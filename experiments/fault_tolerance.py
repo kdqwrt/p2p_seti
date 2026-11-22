@@ -15,6 +15,13 @@ sys.path.insert(0, str(ROOT / "src"))
 from p2p.config import NodeConfig
 from p2p.node.node import Node
 
+from p2p.identity.identity import load_or_create_identity
+from p2p.identity.tls_identity import ensure_tls_certificate
+from p2p.identity.tls_context import (
+    create_client_identity_ssl_context,
+    create_server_identity_ssl_context,
+)
+
 
 SCENARIOS = (
     "normal",
@@ -36,6 +43,69 @@ def free_ports(count: int) -> list[int]:
     finally:
         for sock in sockets:
             sock.close()
+
+
+
+def prepare_tls_identities(root: Path, count: int = 5):
+    """Подготавливает идентичности и сертификаты узлов."""
+
+    identities = []
+    certificates = []
+
+    for i in range(count):
+        state_dir = root / f"node{i + 1}"
+
+        identity = load_or_create_identity(state_dir)
+        certificate = ensure_tls_certificate(
+            identity,
+            state_dir,
+        )
+
+        identities.append(identity)
+        certificates.append(certificate)
+
+    return identities, certificates
+
+
+def prepare_tls_settings(identities, certificates):
+    """Создаёт TLS-контексты и списки доверенных узлов."""
+
+    settings = []
+
+    for i, identity in enumerate(identities):
+        trusted_certificates = [
+            certificate
+            for j, certificate in enumerate(certificates)
+            if j != i
+        ]
+
+        allowed_node_ids = {
+            peer.node_id
+            for j, peer in enumerate(identities)
+            if j != i
+        }
+
+        client_context = create_client_identity_ssl_context(
+            identity,
+            certificates[i],
+            trusted_certificates,
+        )
+
+        server_context = create_server_identity_ssl_context(
+            identity,
+            certificates[i],
+            trusted_certificates,
+        )
+
+        settings.append(
+            {
+                "tls_client_context": client_context,
+                "tls_server_context": server_context,
+                "allowed_node_ids": allowed_node_ids,
+            }
+        )
+
+    return settings
 
 
 def metrics(result) -> dict:
@@ -63,7 +133,13 @@ async def connect(source: Node, destination: Node) -> None:
         expected_node_id=destination.identity.node_id,
     )
 
-async def run_recovery(nodes: list[Node], started: list[Node]) -> dict:
+
+async def run_recovery(
+    nodes: list[Node],
+    started: list[Node],
+    tls_settings=None,
+) -> dict:
+
     node1, node2, node3, node4, node5 = nodes
 
     # Создаём связи между участниками сети.
@@ -96,7 +172,15 @@ async def run_recovery(nodes: list[Node], started: list[Node]) -> dict:
         unavailable_after_stop = True
 
     # Создаём новый объект с прежним каталогом состояния.
-    restored_node = Node(original_config)
+
+    if tls_settings is not None:
+        restored_node = Node(
+            original_config,
+            **tls_settings[2],
+        )
+    else:
+        restored_node = Node(original_config)
+
 
     identity_preserved = (
         restored_node.identity.node_id == original_node_id
@@ -153,7 +237,17 @@ async def run_recovery(nodes: list[Node], started: list[Node]) -> dict:
     }
 
 
-async def run_once(scenario: str, run_number: int) -> dict:
+async def run_once(
+    scenario: str,
+    run_number: int,
+    transport: str = "tcp",
+) -> dict:
+    if transport not in ("tcp", "tls"):
+        raise ValueError(f"Unsupported transport: {transport}")
+
+
+
+
     base = NodeConfig.from_file(
         str(ROOT / "configs" / "node1.json")
     )
@@ -162,10 +256,37 @@ async def run_once(scenario: str, run_number: int) -> dict:
     # Все узлы запускаются без bootstrap.
     # Так мы полностью контролируем начальную топологию.
     with tempfile.TemporaryDirectory(prefix="p2p-fault-") as temp:
+
         root = Path(temp)
         nodes = []
 
+        tls_settings = None
+        identities = None
+        certificates = None
+
+        if transport == "tls":
+            identities, certificates = prepare_tls_identities(
+                root, 5
+            )
+            tls_settings = prepare_tls_settings(
+                identities, certificates
+            )
+
+
+
         for i, port in enumerate(ports):
+            tls_peers = []
+
+            if transport == "tls":
+                tls_peers = [
+                    {
+                        "node_id": peer.node_id.hex(),
+                        "cert_path": str(certificates[j]),
+                    }
+                    for j, peer in enumerate(identities)
+                    if j != i
+                ]
+
             config = replace(
                 base,
                 listen_host="127.0.0.1",
@@ -173,8 +294,20 @@ async def run_once(scenario: str, run_number: int) -> dict:
                 node_state_dir=str(root / f"node{i + 1}"),
                 log_file=str(root / f"node{i + 1}.log"),
                 bootstrap_peers=[],
+                transport_mode=transport,
+                tls_peers=tls_peers,
             )
-            nodes.append(Node(config))
+
+            if transport == "tls":
+                node = Node(
+                    config,
+                    **tls_settings[i],
+                )
+            else:
+                node = Node(config)
+
+            nodes.append(node)
+
 
         started = []
 
@@ -186,10 +319,13 @@ async def run_once(scenario: str, run_number: int) -> dict:
             node1, node2, node3, node4, node5 = nodes
 
             if scenario == "recovery":
+
                 recovery_result = await run_recovery(
                     nodes,
                     started,
+                    tls_settings,
                 )
+
 
                 return {
                     "timestamp_utc": datetime.now(
@@ -382,7 +518,11 @@ async def run_once(scenario: str, run_number: int) -> dict:
                 await node.stop()
 
 
-async def run_experiments(scenario: str, runs: int) -> None:
+async def run_experiments(
+    scenario: str,
+    runs: int,
+    transport: str = "tcp",
+) -> None:
     results = []
 
     print(f"\nСценарий: {scenario}")
@@ -392,7 +532,7 @@ async def run_experiments(scenario: str, runs: int) -> None:
         print(f"\n--- Запуск {run_number}/{runs} ---")
 
         try:
-            result = await run_once(scenario, run_number)
+            result = await run_once(scenario, run_number, transport)
             results.append(result)
 
             lookup = result["lookup"]
@@ -523,20 +663,35 @@ def main() -> None:
         choices=SCENARIOS,
         default="normal",
     )
+
     parser.add_argument(
         "--runs",
         type=int,
         default=1,
     )
 
+    parser.add_argument(
+        "--transport",
+        choices=("tcp", "tls"),
+        default="tcp",
+        help="Transport mode for experiments",
+    )
+
     args = parser.parse_args()
+
 
     if args.runs < 1:
         parser.error("--runs must be >= 1")
 
+
     asyncio.run(
-        run_experiments(args.scenario, args.runs)
+        run_experiments(
+            args.scenario,
+            args.runs,
+            args.transport,
+        )
     )
+
 
 
 if __name__ == "__main__":

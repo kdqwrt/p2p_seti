@@ -5,7 +5,8 @@
   "bootstrap_peers": [
     {
       "host": "127.0.0.1",
-      "port": 9101
+      "port": 9101,
+      "node_id": "08f0226d7f22220ea0d4d2441ac83355ba47a688335a6ac933fbc2119d976121"
     }
   ],
   "node_id_bits": 256,
@@ -17,5 +18,12 @@
   "max_frame_payload": 65536,
   "protocol_version": 1,
   "log_level": "INFO",
-  "log_file": "logs/node2.log"
+  "log_file": "logs/node2.log",
+  "transport_mode": "tls",
+  "tls_peers": [
+    {
+      "node_id": "08f0226d7f22220ea0d4d2441ac83355ba47a688335a6ac933fbc2119d976121",
+      "cert_path": "state/node1/tls/node.crt"
+    }
+  ]
 }

@@ -9,6 +9,30 @@ HEADER_SIZE = 24
 MAX_FRAME_PAYLOAD = 65_536
 
 
+# Битовые флаги заголовка Frame (16 бит).
+
+# Сообщение является ответом на RPC-запрос.
+FLAG_RESPONSE = 0x0001
+
+# Сообщение содержит информацию об ошибке.
+FLAG_ERROR = 0x0002
+
+# Флаг фрагментации.
+# В версии протокола 1 фрагментация не поддерживается.
+FLAG_FRAGMENT = 0x0004
+
+# Биты 3–15 зарезервированы.
+FLAG_RESERVED_MASK = 0xFFF8
+
+# Все определённые биты.
+FLAG_KNOWN_MASK = (
+    FLAG_RESPONSE
+    | FLAG_ERROR
+    | FLAG_FRAGMENT
+)
+
+
+
 class MessageType(IntEnum):
 
     PING = 0x01

@@ -5,6 +5,10 @@ import secrets
 from p2p.protocol.codec import ProtocolError, encode_frame
 from p2p.protocol.frame import Frame
 from p2p.transport.stream_decoder import StreamDecoder
+import ssl
+
+from p2p.identity.tls_peer import verify_tls_peer
+
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,8 @@ async def send_request(
     protocol_version: int,
     max_frame_payload: int,
     local_node_label: str = "stage1-unknown",
+    ssl_context: ssl.SSLContext | None = None,
+    expected_node_id: bytes | None = None,
 ) -> Frame:
     writer: asyncio.StreamWriter | None = None
     rpc_id = frame.request_id.hex()
@@ -33,10 +39,23 @@ async def send_request(
             local_node_label, connection_id, rpc_id, host, port,
         )
 
+        if ssl_context is not None and expected_node_id is None:
+            raise ValueError(
+                "Expected NodeID is required for TLS connection"
+            )
+
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
+            asyncio.open_connection(
+                host,
+                port,
+                ssl=ssl_context,
+            ),
             timeout=connect_timeout,
         )
+
+        # Проверяем идентичность узла до отправки RPC.
+        if ssl_context is not None:
+            verify_tls_peer(writer, expected_node_id)
 
         logger.info(
             "local_node=%s direction=OUT connection_id=%s rpc_id=%s event=connect_ok peer=%s:%d",
@@ -137,17 +156,33 @@ async def send_frame(
     protocol_version: int,
     max_frame_payload: int,
     local_node_label: str = "stage1-unknown",
+    ssl_context: ssl.SSLContext | None = None,
+    expected_node_id: bytes | None = None,
 ) -> None:
     writer: asyncio.StreamWriter | None = None
     rpc_id = frame.request_id.hex()
     connection_id = secrets.token_hex(8)
 
     try:
+        if ssl_context is not None and expected_node_id is None:
+            raise ValueError(
+                "Expected NodeID is required for TLS connection"
+            )
+
         reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(host, port),
+            asyncio.open_connection(
+                host,
+                port,
+                ssl=ssl_context,
+            ),
             timeout=connect_timeout,
         )
+
+        if ssl_context is not None:
+            verify_tls_peer(writer, expected_node_id)
+
         del reader
+
 
         logger.info(
             "local_node=%s direction=OUT connection_id=%s rpc_id=%s event=connect_ok peer=%s:%d",

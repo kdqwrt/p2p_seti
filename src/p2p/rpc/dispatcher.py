@@ -26,7 +26,7 @@ from p2p.protocol.messages import (
     encode_find_node_response,
 )
 from p2p.protocol.payload_codec import PayloadError
-
+from p2p.protocol.constants import FLAG_RESPONSE, FLAG_ERROR
 from collections.abc import Awaitable
 
 from p2p.dht.records import NodeRecord, RecordError, node_record_key
@@ -71,9 +71,19 @@ class Dispatcher:
 
 
 
-    async def dispatch(self, frame: Frame) -> Frame:
+
+    async def dispatch(
+        self,
+        frame: Frame,
+        *,
+        peer_node_id: bytes | None = None,
+    ) -> Frame:
         if frame.message_type == MessageType.PING:
-            return self._handle_ping(frame)
+            return self._handle_ping(
+                frame,
+                peer_node_id=peer_node_id,
+            )
+
 
         if frame.message_type in {
             MessageType.PONG,
@@ -98,7 +108,10 @@ class Dispatcher:
                     message="FIND_NODE is not implemented",
                 )
 
-            return self._handle_find_node(frame)
+            return self._handle_find_node(
+                frame,
+                peer_node_id=peer_node_id,
+            )
 
         if frame.message_type == MessageType.STORE_REQUEST:
             return await self._handle_store(frame)
@@ -120,8 +133,23 @@ class Dispatcher:
         )
 
 
-    def _handle_ping(self, frame: Frame) -> Frame:
+
+    def _handle_ping(
+        self,
+        frame: Frame,
+        *,
+        peer_node_id: bytes | None = None,
+    ) -> Frame:
         ping = decode_ping(frame.payload)
+
+        if (
+            peer_node_id is not None
+            and ping["sender"].node_id != peer_node_id
+        ):
+            raise PayloadError(
+                "PING sender NodeID does not match TLS identity"
+            )
+
 
         if self.on_ping is not None:
             self.on_ping(ping["sender"])
@@ -135,7 +163,7 @@ class Dispatcher:
         return Frame(
             version=frame.version,
             message_type=MessageType.PONG,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=frame.request_id,
             payload=payload,
         )
@@ -143,11 +171,26 @@ class Dispatcher:
 
 
 
-    def _handle_find_node(self, frame: Frame) -> Frame:
+
+    def _handle_find_node(
+        self,
+        frame: Frame,
+        *,
+        peer_node_id: bytes | None = None,
+    ) -> Frame:
         request = decode_find_node_request(frame.payload)
 
         sender = request["sender"]
         target_node_id = request["target_node_id"]
+
+        if (
+            peer_node_id is not None
+            and sender.node_id != peer_node_id
+        ):
+            raise PayloadError(
+                "FIND_NODE sender NodeID does not match TLS identity"
+            )
+
 
         if sender.node_id == self.local_contact.node_id:
             raise PayloadError("Sender cannot be local node")
@@ -163,7 +206,7 @@ class Dispatcher:
         return Frame(
             version=frame.version,
             message_type=MessageType.FIND_NODE_RESPONSE,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=frame.request_id,
             payload=payload,
         )
@@ -209,15 +252,17 @@ class Dispatcher:
         return Frame(
             version=frame.version,
             message_type=MessageType.STORE_RESPONSE,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=frame.request_id,
             payload=encode_store_response(key, True),
         )
 
+
     async def _handle_find_value(self, frame: Frame) -> Frame:
         if self.on_find_value is None:
             return self._make_error(
-                frame, "NOT_IMPLEMENTED", "FIND_VALUE is not implemented"
+                frame, "NOT_IMPLEMENTED",
+                "FIND_VALUE is not implemented"
             )
 
         request = decode_find_value_request(frame.payload)
@@ -230,13 +275,23 @@ class Dispatcher:
                 frame, "STORAGE_ERROR", "Cannot read record"
             )
 
+        contacts: list[Contact] = []
+
+        if record is None and self.on_find_node is not None:
+            contacts = self.on_find_node(key)
+
         return Frame(
             version=frame.version,
             message_type=MessageType.FIND_VALUE_RESPONSE,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=frame.request_id,
-            payload=encode_find_value_response(key, record),
+            payload=encode_find_value_response(
+                key=key,
+                record=record,
+                contacts=contacts,
+            ),
         )
+
 
 
     async def _handle_store_alias(self, frame: Frame) -> Frame:
@@ -276,7 +331,7 @@ class Dispatcher:
         return Frame(
             version=frame.version,
             message_type=MessageType.STORE_ALIAS_RESPONSE,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=frame.request_id,
             payload=encode_store_alias_response(key, True),
         )
@@ -300,7 +355,7 @@ class Dispatcher:
         return Frame(
             version=frame.version,
             message_type=MessageType.FIND_ALIAS_RESPONSE,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=frame.request_id,
             payload=encode_find_alias_response(alias, records),
         )
@@ -315,7 +370,7 @@ class Dispatcher:
         return Frame(
             version=frame.version,
             message_type=MessageType.ERROR,
-            flags=0,
+            flags=FLAG_RESPONSE | FLAG_ERROR,
             request_id=frame.request_id,
             payload=encode_error(
                 code=code,

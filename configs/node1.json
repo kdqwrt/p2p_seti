@@ -12,5 +12,12 @@
   "max_frame_payload": 65536,
   "protocol_version": 1,
   "log_level": "INFO",
-  "log_file": "logs/node1.log"
+  "log_file": "logs/node1.log",
+  "transport_mode": "tls",
+  "tls_peers": [
+    {
+      "node_id": "5816a3996cdee61d4e1b104ad043deb89ce3bb4463ef1f305cc8467c94003d2a",
+      "cert_path": "state/node2/tls/node.crt"
+    }
+  ]
 }

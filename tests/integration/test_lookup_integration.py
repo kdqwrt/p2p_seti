@@ -14,6 +14,7 @@ def get_free_port() -> int:
         return sock.getsockname()[1]
 
 
+
 def make_config(tmp_path, name: str, port: int) -> NodeConfig:
     base = NodeConfig.from_file("configs/node1.json")
 
@@ -24,7 +25,10 @@ def make_config(tmp_path, name: str, port: int) -> NodeConfig:
         listen_port=port,
         bootstrap_peers=[],
         log_file=str(tmp_path / f"{name}.log"),
+        transport_mode="tcp",
+        tls_peers=[],
     )
+
 
 
 @pytest.mark.asyncio

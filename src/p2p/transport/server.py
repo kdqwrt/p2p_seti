@@ -13,8 +13,12 @@ from p2p.transport.stream_decoder import StreamDecoder
 from collections.abc import Callable
 from collections.abc import Awaitable
 from p2p.dht.records import NodeRecord
-
-
+import ssl
+from p2p.identity.tls_peer import (
+    TLSPeerError,
+    verify_allowed_tls_peer,
+)
+from p2p.protocol.constants import FLAG_RESPONSE, FLAG_ERROR
 logger = logging.getLogger(__name__)
 
 
@@ -29,17 +33,19 @@ class TCPServer:
         max_frame_payload: int,
         local_node_label: str = "stage1-unknown",
         on_ping: Callable[[Contact], None] | None = None,
-            on_find_node: Callable[[bytes], list[Contact]] | None = None,
-            on_store: Callable[[NodeRecord], Awaitable[bytes]] | None = None,
-            on_find_value: Callable[
-                [bytes], Awaitable[NodeRecord | None]
-            ] | None = None,
+        on_find_node: Callable[[bytes], list[Contact]] | None = None,
+        on_store: Callable[[NodeRecord], Awaitable[bytes]] | None = None,
+        on_find_value: Callable[
+            [bytes], Awaitable[NodeRecord | None]
+        ] | None = None,
         on_store_alias: Callable[
             [AliasRecord], Awaitable[bytes]
         ] | None = None,
         on_find_alias: Callable[
             [str], Awaitable[list[AliasRecord]]
         ] | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        allowed_node_ids: set[bytes] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -57,12 +63,38 @@ class TCPServer:
             on_store_alias=on_store_alias,
             on_find_alias=on_find_alias,
         )
+        self.ssl_context = ssl_context
+        self.allowed_node_ids = (
+            frozenset(allowed_node_ids)
+            if allowed_node_ids is not None
+            else None
+        )
+        if self.ssl_context is not None:
+            if not self.allowed_node_ids:
+                raise ValueError(
+                    "TLS server requires authorized NodeIDs"
+                )
+
+            if self.ssl_context.verify_mode != ssl.CERT_REQUIRED:
+                raise ValueError(
+                    "TLS server requires client certificate verification"
+                )
+            if (
+                self.ssl_context.minimum_version
+                != ssl.TLSVersion.TLSv1_3
+                or self.ssl_context.maximum_version
+                != ssl.TLSVersion.TLSv1_3
+            ):
+                raise ValueError(
+                    "TLS server requires TLS 1.3 only"
+                )
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(
             self._handle_connection,
             self.host,
             self.port,
+            ssl=self.ssl_context,
         )
         logger.info(
             "local_node=%s direction=LOCAL connection_id=- rpc_id=- event=server_started listen=%s:%s",
@@ -92,6 +124,30 @@ class TCPServer:
     ) -> None:
         peer = writer.get_extra_info("peername")
         connection_id = secrets.token_hex(8)
+
+        peer_node_id: bytes | None = None
+
+        if self.ssl_context is not None:
+            try:
+                peer_node_id = verify_allowed_tls_peer(
+                    writer,
+                    self.allowed_node_ids,
+                )
+            except TLSPeerError as exc:
+                logger.warning(
+                    "event=tls_peer_rejected peer=%s error=%s",
+                    peer,
+                    exc,
+                )
+                writer.close()
+                await writer.wait_closed()
+                return
+
+            logger.info(
+                "event=tls_peer_authenticated peer=%s node_id=%s",
+                peer,
+                peer_node_id.hex(),
+            )
 
         logger.info(
             "local_node=%s direction=IN connection_id=%s rpc_id=- event=connection_opened peer=%s",
@@ -170,7 +226,12 @@ class TCPServer:
 
                 for frame in frames:
                     try:
-                        await self._handle_frame(frame, writer, connection_id)
+                        await self._handle_frame(
+                            frame,
+                            writer,
+                            connection_id,
+                            peer_node_id=peer_node_id,
+                        )
                     except PayloadError as exc:
                         close_reason = "invalid_payload"
                         logger.warning(
@@ -197,12 +258,16 @@ class TCPServer:
                 self.local_node_label, connection_id, peer, close_reason,
             )
 
+
     async def _handle_frame(
         self,
         frame: Frame,
         writer: asyncio.StreamWriter,
         connection_id: str,
+        *,
+        peer_node_id: bytes | None = None,
     ) -> None:
+
         rpc_id = frame.request_id.hex()
         logger.info(
             "local_node=%s direction=IN connection_id=%s rpc_id=%s event=frame_received type=%s payload_size=%d",
@@ -210,7 +275,10 @@ class TCPServer:
             frame.message_type.name, len(frame.payload),
         )
 
-        response = await self._dispatcher.dispatch(frame)
+        response = await self._dispatcher.dispatch(
+            frame,
+            peer_node_id=peer_node_id,
+        )
         if response is None:
             return
 
@@ -239,7 +307,7 @@ class TCPServer:
         error_frame = Frame(
             version=request_frame.version,
             message_type=MessageType.ERROR,
-            flags=0,
+            flags=FLAG_RESPONSE | FLAG_ERROR,
             request_id=request_frame.request_id,
             payload=encode_error(code=code, message=message),
         )

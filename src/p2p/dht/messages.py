@@ -9,7 +9,7 @@ from p2p.protocol.payload_codec import (
     decode_payload,
     encode_payload,
 )
-
+from p2p.protocol.contact import Contact
 
 def _check_fields(payload: dict, expected: set[str]) -> None:
     if set(payload) != expected:
@@ -107,44 +107,99 @@ def decode_find_value_request(data: bytes) -> dict:
     return payload
 
 
+
 def encode_find_value_response(
     key: bytes,
     record: NodeRecord | None,
+    contacts: list[Contact] | None = None,
 ) -> bytes:
     _check_key(key)
+
+    if contacts is None:
+        contacts = []
+
+    if not isinstance(contacts, list):
+        raise PayloadError("Contacts must be a list")
+
+    if len(contacts) > 256:
+        raise PayloadError("Too many contacts")
+
+    if record is not None:
+        validate_node_record(record)
+
+        if node_record_key(record.node_id) != key:
+            raise PayloadError("DHT key mismatch")
+
+        if contacts:
+            raise PayloadError("Unexpected contacts")
 
     return encode_payload({
         "key": key,
         "found": record is not None,
         "record": record.to_bytes() if record else None,
+        "contacts": [
+            contact.to_dict() for contact in contacts
+        ],
     })
+
+
 
 
 def decode_find_value_response(data: bytes) -> dict:
     payload = decode_payload(data)
 
-    _check_fields(payload, {"key", "found", "record"})
+    _check_fields(
+        payload,
+        {"key", "found", "record", "contacts"},
+    )
     _check_key(payload["key"])
 
     if type(payload["found"]) is not bool:
         raise PayloadError("Invalid found flag")
+
+    raw_contacts = payload["contacts"]
+
+    if not isinstance(raw_contacts, list):
+        raise PayloadError("Contacts must be a list")
+
+    if len(raw_contacts) > 256:
+        raise PayloadError("Too many contacts")
+
+    contacts = [
+        Contact.from_dict(item)
+        for item in raw_contacts
+    ]
 
     if payload["found"]:
         if not isinstance(payload["record"], bytes):
             raise PayloadError("Found record must be bytes")
 
         try:
-            record = NodeRecord.from_bytes(payload["record"])
+            record = NodeRecord.from_bytes(
+                payload["record"]
+            )
             validate_node_record(record)
         except RecordError as exc:
-            raise PayloadError("Invalid returned NodeRecord") from exc
+            raise PayloadError(
+                "Invalid returned NodeRecord"
+            ) from exc
+
+        if node_record_key(record.node_id) != payload["key"]:
+            raise PayloadError("DHT key mismatch")
+
+        if contacts:
+            raise PayloadError("Unexpected contacts")
+
     else:
         if payload["record"] is not None:
             raise PayloadError("Unexpected record")
+
         record = None
 
     return {
         "key": payload["key"],
         "found": payload["found"],
         "record": record,
+        "contacts": contacts,
     }
+

@@ -2,9 +2,10 @@ import argparse
 import asyncio
 import csv
 import json
+import statistics
 from datetime import datetime, timezone
 from pathlib import Path
-
+from itertools import product
 from fault_tolerance import SCENARIOS, run_once
 
 
@@ -12,7 +13,12 @@ ROOT = Path(__file__).resolve().parents[1]
 RESULTS_DIR = ROOT / "experiments" / "results"
 
 
-async def compare_scenarios(runs: int):
+
+async def compare_scenarios(
+    runs: int,
+    transport: str = "tcp",
+):
+
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
 
     all_results = []
@@ -22,14 +28,31 @@ async def compare_scenarios(runs: int):
     print("P2P FAULT TOLERANCE EXPERIMENTS")
     print("=" * 60)
 
-    for scenario in SCENARIOS:
-        print(f"\nСценарий: {scenario}")
+
+    transports = (
+        ("tcp", "tls")
+        if transport == "both"
+        else (transport,)
+    )
+
+    for selected_transport, scenario in product(
+        transports,
+        SCENARIOS,
+    ):
+        print(f"\nСценарий: {scenario} | Транспорт: {selected_transport}")
+
 
         scenario_results = []
 
         for run_number in range(1, runs + 1):
             try:
-                result = await run_once(scenario, run_number)
+
+                result = await run_once(
+                    scenario,
+                    run_number,
+                    selected_transport,
+                )
+
 
                 scenario_results.append(result)
                 all_results.append(result)
@@ -79,14 +102,49 @@ async def compare_scenarios(runs: int):
                 if values else None
             )
 
+
+        durations = [
+            result["lookup"]["duration_ms"]
+            for result in scenario_results
+            if result.get("success") and "lookup" in result
+        ]
+
+        median_duration = (
+            round(statistics.median(durations), 3)
+            if durations else None
+        )
+
+        min_duration = (
+            round(min(durations), 3)
+            if durations else None
+        )
+
+        max_duration = (
+            round(max(durations), 3)
+            if durations else None
+        )
+
+        std_duration = (
+            round(statistics.stdev(durations), 3)
+            if len(durations) >= 2 else None
+        )
+
+
         summary.append({
             "scenario": scenario,
+            "transport": selected_transport,
             "runs": runs,
             "successful": len(successful),
             "success_rate": round(
                 len(successful) / runs * 100, 2
             ),
             "average_duration_ms": average("duration_ms"),
+
+            "median_duration_ms": median_duration,
+            "min_duration_ms": min_duration,
+            "max_duration_ms": max_duration,
+            "std_duration_ms": std_duration,
+
             "average_rpc": average("rpc_count"),
             "average_iterations": average("iterations"),
             "average_find_node_timeouts": average("timeouts"),
@@ -147,6 +205,7 @@ def main():
         description="Compare P2P fault tolerance scenarios"
     )
 
+
     parser.add_argument(
         "--runs",
         type=int,
@@ -154,12 +213,24 @@ def main():
         help="Number of runs per scenario",
     )
 
+
+    parser.add_argument(
+        "--transport",
+        choices=("tcp", "tls", "both"),
+        default="tcp",
+        help="Transport mode: TCP, TLS or both",
+    )
+
+
     args = parser.parse_args()
+
 
     if args.runs < 1:
         parser.error("--runs must be >= 1")
 
-    asyncio.run(compare_scenarios(args.runs))
+    asyncio.run(
+        compare_scenarios(args.runs, args.transport)
+    )
 
 
 if __name__ == "__main__":

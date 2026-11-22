@@ -1,11 +1,12 @@
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 
 class ConfigError(Exception):
     """Ошибка конфигурации узла."""
+
 
 
 @dataclass(slots=True)
@@ -28,6 +29,8 @@ class NodeConfig:
 
     log_level: str
     log_file: str
+    transport_mode: str = "tcp"
+    tls_peers: list[dict[str, str]] = field(default_factory=list)
 
     @classmethod
     def from_file(cls, path: str | Path) -> "NodeConfig":
@@ -66,6 +69,8 @@ class NodeConfig:
                 protocol_version=data["protocol_version"],
                 log_level=data["log_level"],
                 log_file=data["log_file"],
+                transport_mode=data["transport_mode"],
+                tls_peers=data.get("tls_peers", []),
             )
 
         except KeyError as exc:
@@ -132,6 +137,107 @@ class NodeConfig:
             raise ConfigError(
                 "bootstrap_peers must be a list"
             )
+
+
+        for index, peer in enumerate(self.bootstrap_peers):
+            if not isinstance(peer, dict):
+                raise ConfigError(
+                    f"bootstrap_peers[{index}] must be an object"
+                )
+
+            host = peer.get("host")
+            port = peer.get("port")
+
+            if not isinstance(host, str) or not host.strip():
+                raise ConfigError(
+                    f"bootstrap_peers[{index}].host must be a string"
+                )
+
+            if (
+                type(port) is not int
+                or not 1 <= port <= 65535
+            ):
+                raise ConfigError(
+                    f"bootstrap_peers[{index}].port must be between 1 and 65535"
+                )
+
+            # NodeID необязателен для старого TCP-режима.
+            # В TLS-режиме его наличие проверит Node.
+            if "node_id" in peer:
+                node_id = peer["node_id"]
+
+                if not isinstance(node_id, str):
+                    raise ConfigError(
+                        f"bootstrap_peers[{index}].node_id must be a string"
+                    )
+
+                if len(node_id) != 64:
+                    raise ConfigError(
+                        f"bootstrap_peers[{index}].node_id must be 64 hex characters"
+                    )
+
+                try:
+                    bytes.fromhex(node_id)
+                except ValueError as exc:
+                    raise ConfigError(
+                        f"bootstrap_peers[{index}].node_id must be hexadecimal"
+                    ) from exc
+
+            if self.transport_mode not in ("tcp", "tls"):
+                raise ConfigError(
+                    "transport_mode must be 'tcp' or 'tls'"
+                )
+
+            if not isinstance(self.tls_peers, list):
+                raise ConfigError(
+                    "tls_peers must be a list"
+                )
+
+            if self.transport_mode == "tls" and not self.tls_peers:
+                raise ConfigError(
+                    "TLS mode requires at least one trusted peer"
+                )
+
+            seen_node_ids = set()
+
+            for index, peer in enumerate(self.tls_peers):
+                if not isinstance(peer, dict):
+                    raise ConfigError(
+                        f"tls_peers[{index}] must be an object"
+                    )
+
+                node_id = peer.get("node_id")
+                cert_path = peer.get("cert_path")
+
+                if (
+                        not isinstance(node_id, str)
+                        or len(node_id) != 64
+                ):
+                    raise ConfigError(
+                        f"tls_peers[{index}].node_id must be 64 hex characters"
+                    )
+
+                try:
+                    node_id_bytes = bytes.fromhex(node_id)
+                except ValueError as exc:
+                    raise ConfigError(
+                        f"tls_peers[{index}].node_id must be hexadecimal"
+                    ) from exc
+
+                if node_id_bytes in seen_node_ids:
+                    raise ConfigError(
+                        "Duplicate trusted TLS NodeID"
+                    )
+
+                seen_node_ids.add(node_id_bytes)
+
+                if (
+                        not isinstance(cert_path, str)
+                        or not cert_path.strip()
+                ):
+                    raise ConfigError(
+                        f"tls_peers[{index}].cert_path must be a non-empty string"
+                    )
 
     @property
     def connect_timeout(self) -> float:

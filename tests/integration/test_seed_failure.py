@@ -38,6 +38,7 @@ async def test_lookup_after_bootstrap_seed_stops(tmp_path):
     started = []
 
     for i in range(5):
+
         config = replace(
             base,
             node_state_dir=str(
@@ -58,7 +59,10 @@ async def test_lookup_after_bootstrap_seed_stops(tmp_path):
                     }
                 ]
             ),
+            transport_mode="tcp",
+            tls_peers=[],
         )
+
 
         nodes.append(Node(config))
 

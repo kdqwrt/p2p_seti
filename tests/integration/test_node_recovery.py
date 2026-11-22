@@ -42,6 +42,8 @@ async def test_node_recovery(tmp_path):
             node_state_dir=str(tmp_path / f"node{i + 1}"),
             log_file=str(tmp_path / f"node{i + 1}.log"),
             bootstrap_peers=[],
+            transport_mode="tcp",
+            tls_peers=[],
         )
         for i in range(3)
     ]

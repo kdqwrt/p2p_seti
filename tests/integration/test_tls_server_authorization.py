@@ -74,6 +74,7 @@ async def test_tls_server_accepts_authorized_client(tmp_path):
         max_frame_payload=65536,
         ssl_context=server_ssl,
         allowed_node_ids={identity1.node_id},
+        replay_db_path=tmp_path / "replay.sqlite3",
         on_ping=lambda contact: received.append(contact.node_id),
     )
 
@@ -141,6 +142,7 @@ async def test_tls_server_rejects_disallowed_client(tmp_path):
         max_frame_payload=65536,
         ssl_context=server_ssl,
         allowed_node_ids={identity1.node_id},
+        replay_db_path=tmp_path / "replay.sqlite3",
         on_ping=lambda contact: received.append(contact.node_id),
     )
 

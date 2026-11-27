@@ -23,29 +23,18 @@ class ProtocolError(Exception):
 
 
 
-def validate_flags(
-    message_type: MessageType,
-    flags: int,
-) -> None:
-    """
-    Проверяет флаги заголовка Frame.
 
-    flags=0 временно разрешён для совместимости
-    с существующими сообщениями протокола.
-    """
+def validate_flags(message_type: MessageType, flags: int) -> None:
+    """Проверяет допустимость флагов для типа сообщения."""
 
     if not isinstance(flags, int) or not 0 <= flags <= 0xFFFF:
         raise ProtocolError("Invalid flags value")
 
     if flags & FLAG_FRAGMENT:
-        raise ProtocolError(
-            "Frame fragmentation is not supported"
-        )
+        raise ProtocolError("Frame fragmentation is not supported")
 
     if flags & FLAG_RESERVED_MASK:
-        raise ProtocolError(
-            "Reserved flags must be zero"
-        )
+        raise ProtocolError("Reserved flags must be zero")
 
     response_types = {
         MessageType.PONG,
@@ -54,42 +43,36 @@ def validate_flags(
         MessageType.FIND_VALUE_RESPONSE,
         MessageType.STORE_ALIAS_RESPONSE,
         MessageType.FIND_ALIAS_RESPONSE,
-        MessageType.ERROR,
     }
 
-    is_response = message_type in response_types
+    request_types = {
+        MessageType.PING,
+        MessageType.FIND_NODE_REQUEST,
+        MessageType.STORE_REQUEST,
+        MessageType.FIND_VALUE_REQUEST,
+        MessageType.STORE_ALIAS_REQUEST,
+        MessageType.FIND_ALIAS_REQUEST,
+    }
 
-    # Совместимость с текущими сообщениями.
-    if flags == 0:
-        return
+    if message_type in request_types:
+        expected_flags = 0
 
-    # Флаг ответа недопустим для запросов.
-    if flags & FLAG_RESPONSE and not is_response:
+    elif message_type in response_types:
+        expected_flags = FLAG_RESPONSE
+
+    elif message_type == MessageType.ERROR:
+        expected_flags = FLAG_RESPONSE | FLAG_ERROR
+
+    else:
+        raise ProtocolError("Unknown message type")
+
+    if flags != expected_flags:
         raise ProtocolError(
-            "Response flag is invalid for request"
+            f"Invalid flags for {message_type.name}: "
+            f"expected 0x{expected_flags:04X}, "
+            f"received 0x{flags:04X}"
         )
 
-    # Сообщения-ответы должны иметь RESPONSE,
-    # если используются ненулевые флаги.
-    if is_response and not (flags & FLAG_RESPONSE):
-        raise ProtocolError(
-            "Response flag is required"
-        )
-
-    # ERROR допускается только для MessageType.ERROR.
-    if flags & FLAG_ERROR:
-        if message_type != MessageType.ERROR:
-            raise ProtocolError(
-                "Error flag is invalid for this message type"
-            )
-
-    # Для ERROR при ненулевых флагах
-    # должны присутствовать оба признака.
-    if message_type == MessageType.ERROR:
-        if flags != (FLAG_RESPONSE | FLAG_ERROR):
-            raise ProtocolError(
-                "ERROR requires RESPONSE and ERROR flags"
-            )
 
 
 def encode_frame(

@@ -52,3 +52,30 @@ Thumbs.db
 *.key
 *.p12
 *.pfx
+
+# Additional private keys and certificates
+*.pem
+*.p12
+*.pfx
+*.pk8
+
+# Private backups
+private-backup/
+
+# Project archives
+*.zip
+*.7z
+*.rar
+
+# TLS key logs
+*keylog*
+
+# Network traffic captures
+*.pcap
+*.pcapng
+
+# SQLite runtime files
+*.sqlite3
+*.sqlite3-*
+*.db-shm
+*.db-wal

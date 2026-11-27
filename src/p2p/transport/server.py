@@ -1,24 +1,36 @@
+
 import asyncio
 import logging
 import secrets
+import ssl
+
+from pathlib import Path
+from collections.abc import Callable, Awaitable
+
 from p2p.dht.alias_records import AliasRecord
+from p2p.dht.records import NodeRecord
+from p2p.identity.tls_peer import (
+    TLSPeerError,
+    verify_allowed_tls_peer,
+)
 from p2p.protocol.codec import ProtocolError, encode_frame
 from p2p.protocol.contact import Contact
-from p2p.protocol.constants import MessageType
+from p2p.protocol.constants import (
+    MessageType,
+    FLAG_RESPONSE,
+    FLAG_ERROR,
+)
 from p2p.protocol.frame import Frame
 from p2p.protocol.messages import encode_error
 from p2p.protocol.payload_codec import PayloadError
 from p2p.rpc.dispatcher import Dispatcher
 from p2p.transport.stream_decoder import StreamDecoder
-from collections.abc import Callable
-from collections.abc import Awaitable
-from p2p.dht.records import NodeRecord
-import ssl
-from p2p.identity.tls_peer import (
-    TLSPeerError,
-    verify_allowed_tls_peer,
+from p2p.transport.replay_guard import (
+    ReplayGuard,
+    ReplayStoreError,
 )
-from p2p.protocol.constants import FLAG_RESPONSE, FLAG_ERROR
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -46,6 +58,7 @@ class TCPServer:
         ] | None = None,
         ssl_context: ssl.SSLContext | None = None,
         allowed_node_ids: set[bytes] | None = None,
+        replay_db_path: str | Path | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -53,7 +66,9 @@ class TCPServer:
         self.protocol_version = protocol_version
         self.max_frame_payload = max_frame_payload
         self.local_node_label = local_node_label
+
         self._server: asyncio.Server | None = None
+
         self._dispatcher = Dispatcher(
             local_contact,
             on_ping=on_ping,
@@ -63,12 +78,28 @@ class TCPServer:
             on_store_alias=on_store_alias,
             on_find_alias=on_find_alias,
         )
+
         self.ssl_context = ssl_context
+
+        # В защищённом режиме нельзя работать без
+        # постоянного хранилища истории запросов.
+        if ssl_context is not None and replay_db_path is None:
+            raise ValueError(
+                "TLS requires persistent replay_db_path"
+            )
+
+        self.replay_guard = (
+            ReplayGuard(replay_db_path)
+            if ssl_context is not None
+            else None
+        )
+
         self.allowed_node_ids = (
             frozenset(allowed_node_ids)
             if allowed_node_ids is not None
             else None
         )
+
         if self.ssl_context is not None:
             if not self.allowed_node_ids:
                 raise ValueError(
@@ -79,6 +110,7 @@ class TCPServer:
                 raise ValueError(
                     "TLS server requires client certificate verification"
                 )
+
             if (
                 self.ssl_context.minimum_version
                 != ssl.TLSVersion.TLSv1_3
@@ -96,25 +128,35 @@ class TCPServer:
             self.port,
             ssl=self.ssl_context,
         )
+
         logger.info(
-            "local_node=%s direction=LOCAL connection_id=- rpc_id=- event=server_started listen=%s:%s",
-            self.local_node_label, self.host, self.port,
+            "local_node=%s direction=LOCAL connection_id=- "
+            "rpc_id=- event=server_started listen=%s:%s",
+            self.local_node_label,
+            self.host,
+            self.port,
         )
 
     async def serve_forever(self) -> None:
         if self._server is None:
             raise RuntimeError("Server is not started")
+
         async with self._server:
             await self._server.serve_forever()
 
     async def stop(self) -> None:
         if self._server is None:
             return
+
         self._server.close()
         await self._server.wait_closed()
+
         logger.info(
-            "local_node=%s direction=LOCAL connection_id=- rpc_id=- event=server_stopped listen=%s:%s",
-            self.local_node_label, self.host, self.port,
+            "local_node=%s direction=LOCAL connection_id=- "
+            "rpc_id=- event=server_stopped listen=%s:%s",
+            self.local_node_label,
+            self.host,
+            self.port,
         )
 
     async def _handle_connection(
@@ -123,7 +165,12 @@ class TCPServer:
         writer: asyncio.StreamWriter,
     ) -> None:
         peer = writer.get_extra_info("peername")
+
         connection_id = secrets.token_hex(8)
+
+        # Уникальный идентификатор данной TLS-сессии.
+        # Используется для журнала и регистрации запроса.
+        session_id = secrets.token_bytes(16)
 
         peer_node_id: bytes | None = None
 
@@ -133,33 +180,41 @@ class TCPServer:
                     writer,
                     self.allowed_node_ids,
                 )
+
             except TLSPeerError as exc:
                 logger.warning(
                     "event=tls_peer_rejected peer=%s error=%s",
                     peer,
                     exc,
                 )
+
                 writer.close()
                 await writer.wait_closed()
                 return
 
             logger.info(
-                "event=tls_peer_authenticated peer=%s node_id=%s",
+                "event=tls_peer_authenticated "
+                "peer=%s node_id=%s session_id=%s",
                 peer,
                 peer_node_id.hex(),
+                session_id.hex(),
             )
 
         logger.info(
-            "local_node=%s direction=IN connection_id=%s rpc_id=- event=connection_opened peer=%s",
-            self.local_node_label, connection_id, peer,
+            "local_node=%s direction=IN "
+            "connection_id=%s rpc_id=- "
+            "event=connection_opened peer=%s",
+            self.local_node_label,
+            connection_id,
+            peer,
         )
 
         decoder = StreamDecoder(
             expected_version=self.protocol_version,
             max_payload=self.max_frame_payload,
         )
-        close_reason = "normal"
 
+        close_reason = "normal"
         frame_deadline: float | None = None
 
         try:
@@ -184,36 +239,58 @@ class TCPServer:
                     close_reason = "read_timeout"
 
                     logger.warning(
-                        "local_node=%s direction=IN connection_id=%s rpc_id=- event=read_timeout peer=%s",
-                        self.local_node_label, connection_id, peer,
+                        "local_node=%s direction=IN "
+                        "connection_id=%s rpc_id=- "
+                        "event=read_timeout peer=%s",
+                        self.local_node_label,
+                        connection_id,
+                        peer,
                     )
                     break
 
                 if not data:
                     if decoder.buffered_bytes > 0:
                         close_reason = "disconnect_inside_frame"
+
                         logger.warning(
-                            "local_node=%s direction=IN connection_id=%s rpc_id=- event=incomplete_frame peer=%s buffered_bytes=%d",
-                            self.local_node_label, connection_id, peer, decoder.buffered_bytes,
+                            "local_node=%s direction=IN "
+                            "connection_id=%s rpc_id=- "
+                            "event=incomplete_frame "
+                            "peer=%s buffered_bytes=%d",
+                            self.local_node_label,
+                            connection_id,
+                            peer,
+                            decoder.buffered_bytes,
                         )
                     else:
                         close_reason = "peer_disconnected"
+
                         logger.info(
-                            "local_node=%s direction=IN connection_id=%s rpc_id=- event=peer_disconnected peer=%s",
-                            self.local_node_label, connection_id, peer,
+                            "local_node=%s direction=IN "
+                            "connection_id=%s rpc_id=- "
+                            "event=peer_disconnected peer=%s",
+                            self.local_node_label,
+                            connection_id,
+                            peer,
                         )
                     break
 
                 try:
                     frames = decoder.feed_data(data)
+
                 except ProtocolError as exc:
                     close_reason = "protocol_error"
+
                     logger.warning(
-                        "local_node=%s direction=IN connection_id=%s rpc_id=- event=decode_error peer=%s error=%s",
-                        self.local_node_label, connection_id, peer, exc,
+                        "local_node=%s direction=IN "
+                        "connection_id=%s rpc_id=- "
+                        "event=decode_error peer=%s error=%s",
+                        self.local_node_label,
+                        connection_id,
+                        peer,
+                        exc,
                     )
                     break
-
 
                 if decoder.buffered_bytes > 0:
                     if frame_deadline is None:
@@ -231,14 +308,23 @@ class TCPServer:
                             writer,
                             connection_id,
                             peer_node_id=peer_node_id,
+                            session_id=session_id,
                         )
+
                     except PayloadError as exc:
                         close_reason = "invalid_payload"
+
                         logger.warning(
-                            "local_node=%s direction=IN connection_id=%s rpc_id=%s event=invalid_payload peer=%s error=%s",
-                            self.local_node_label, connection_id,
-                            frame.request_id.hex(), peer, exc,
+                            "local_node=%s direction=IN "
+                            "connection_id=%s rpc_id=%s "
+                            "event=invalid_payload peer=%s error=%s",
+                            self.local_node_label,
+                            connection_id,
+                            frame.request_id.hex(),
+                            peer,
+                            exc,
                         )
+
                         await self._send_error(
                             writer=writer,
                             request_frame=frame,
@@ -247,17 +333,24 @@ class TCPServer:
                             connection_id=connection_id,
                         )
                         return
+
         finally:
             writer.close()
+
             try:
                 await writer.wait_closed()
             except Exception:
                 pass
-            logger.info(
-                "local_node=%s direction=IN connection_id=%s rpc_id=- event=connection_closed peer=%s reason=%s",
-                self.local_node_label, connection_id, peer, close_reason,
-            )
 
+            logger.info(
+                "local_node=%s direction=IN "
+                "connection_id=%s rpc_id=- "
+                "event=connection_closed peer=%s reason=%s",
+                self.local_node_label,
+                connection_id,
+                peer,
+                close_reason,
+            )
 
     async def _handle_frame(
         self,
@@ -266,19 +359,77 @@ class TCPServer:
         connection_id: str,
         *,
         peer_node_id: bytes | None = None,
+        session_id: bytes | None = None,
     ) -> None:
-
         rpc_id = frame.request_id.hex()
+
         logger.info(
-            "local_node=%s direction=IN connection_id=%s rpc_id=%s event=frame_received type=%s payload_size=%d",
-            self.local_node_label, connection_id, rpc_id,
-            frame.message_type.name, len(frame.payload),
+            "local_node=%s direction=IN "
+            "connection_id=%s rpc_id=%s "
+            "event=frame_received type=%s payload_size=%d",
+            self.local_node_label,
+            connection_id,
+            rpc_id,
+            frame.message_type.name,
+            len(frame.payload),
         )
 
+        # Replay-защита выполняется только для
+        # аутентифицированных TLS-соединений.
+        if self.replay_guard is not None:
+            if peer_node_id is None or session_id is None:
+                raise RuntimeError(
+                    "Missing authenticated TLS session"
+                )
+
+            try:
+                first_seen = self.replay_guard.register(
+                    peer_node_id=peer_node_id,
+                    message_id=frame.request_id,
+                    session_id=session_id,
+                    message_type=int(frame.message_type),
+                    payload=frame.payload,
+                )
+
+            except ReplayStoreError:
+                logger.exception(
+                    "event=replay_store_failure"
+                )
+
+                await self._send_error(
+                    writer,
+                    frame,
+                    "REPLAY_STORE_ERROR",
+                    "Request cannot be safely processed",
+                    connection_id,
+                )
+                return
+
+            if not first_seen:
+                logger.warning(
+                    "event=replay_rejected "
+                    "session_id=%s peer_node_id=%s message_id=%s",
+                    session_id.hex(),
+                    peer_node_id.hex(),
+                    frame.request_id.hex(),
+                )
+
+                await self._send_error(
+                    writer,
+                    frame,
+                    "REPLAY_DETECTED",
+                    "Duplicate message_id",
+                    connection_id,
+                )
+                return
+
+        # Прикладное действие выполняется только после
+        # успешной регистрации уникального сообщения.
         response = await self._dispatcher.dispatch(
             frame,
             peer_node_id=peer_node_id,
         )
+
         if response is None:
             return
 
@@ -287,13 +438,19 @@ class TCPServer:
             expected_version=self.protocol_version,
             max_payload=self.max_frame_payload,
         )
+
         writer.write(data)
         await writer.drain()
 
         logger.info(
-            "local_node=%s direction=OUT connection_id=%s rpc_id=%s event=frame_sent type=%s payload_size=%d",
-            self.local_node_label, connection_id, response.request_id.hex(),
-            response.message_type.name, len(response.payload),
+            "local_node=%s direction=OUT "
+            "connection_id=%s rpc_id=%s "
+            "event=frame_sent type=%s payload_size=%d",
+            self.local_node_label,
+            connection_id,
+            response.request_id.hex(),
+            response.message_type.name,
+            len(response.payload),
         )
 
     async def _send_error(
@@ -309,16 +466,27 @@ class TCPServer:
             message_type=MessageType.ERROR,
             flags=FLAG_RESPONSE | FLAG_ERROR,
             request_id=request_frame.request_id,
-            payload=encode_error(code=code, message=message),
+            payload=encode_error(
+                code=code,
+                message=message,
+            ),
         )
+
         data = encode_frame(
             error_frame,
             expected_version=self.protocol_version,
             max_payload=self.max_frame_payload,
         )
+
         writer.write(data)
         await writer.drain()
+
         logger.info(
-            "local_node=%s direction=OUT connection_id=%s rpc_id=%s event=error_sent code=%s",
-            self.local_node_label, connection_id, request_frame.request_id.hex(), code,
+            "local_node=%s direction=OUT "
+            "connection_id=%s rpc_id=%s "
+            "event=error_sent code=%s",
+            self.local_node_label,
+            connection_id,
+            request_frame.request_id.hex(),
+            code,
         )

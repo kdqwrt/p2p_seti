@@ -74,6 +74,7 @@ async def test_tls_rejects_spoofed_ping_sender(tmp_path):
         ssl_context=server_ssl,
         allowed_node_ids={attacker.node_id},
         on_ping=lambda contact: received.append(contact.node_id),
+        replay_db_path=tmp_path / "replay.sqlite3",
     )
 
     await server.start()
@@ -165,6 +166,7 @@ async def test_tls_rejects_spoofed_find_node_sender(tmp_path):
         ssl_context=server_ssl,
         allowed_node_ids={attacker.node_id},
         on_find_node=on_find_node,
+        replay_db_path=tmp_path / "replay.sqlite3",
     )
 
     await server.start()

@@ -230,6 +230,7 @@ class Node:
             on_find_alias=self.alias_storage.get_all,
             ssl_context=self.tls_server_context,
             allowed_node_ids=self.allowed_node_ids,
+            replay_db_path=f"{config.node_state_dir}/replay.sqlite3",
         )
 
 
@@ -1080,6 +1081,7 @@ class Node:
             target_node_id,
             limit=candidate_limit,
         )
+        verification_tasks: dict[bytes, asyncio.Task[bool]] = {}
 
         async def find_node_callback(
             contact: Contact,
@@ -1091,16 +1093,26 @@ class Node:
             )
 
         async def verify_callback(contact: Contact) -> bool:
-            try:
-                await self.ping(
-                    host=contact.host,
-                    port=contact.port,
-                    expected_node_id=contact.node_id,
-                )
-                return True
 
-            except (OSError, RpcError):
-                return False
+            async def check_contact() -> bool:
+                try:
+                    await self.ping(
+                        host=contact.host,
+                        port=contact.port,
+                        expected_node_id=contact.node_id,
+                    )
+                    return True
+
+                except (OSError, RpcError):
+                    return False
+
+            task = verification_tasks.get(contact.node_id)
+
+            if task is None:
+                task = asyncio.create_task(check_contact())
+                verification_tasks[contact.node_id] = task
+
+            return await asyncio.shield(task)
 
         result = await iterative_lookup(
             local_node_id=self.identity.node_id,

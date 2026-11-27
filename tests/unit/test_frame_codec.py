@@ -4,7 +4,7 @@ from p2p.protocol.codec import HEADER_STRUCT, encode_frame
 from p2p.protocol.constants import (
     HEADER_SIZE,
     PROTOCOL_VERSION,
-    MessageType,
+    MessageType, FLAG_RESPONSE,
 )
 from p2p.protocol.frame import Frame
 from p2p.transport.stream_decoder import StreamDecoder
@@ -131,7 +131,7 @@ def test_multiple_frames_in_single_chunk():
     frame2 = Frame(
         version=PROTOCOL_VERSION,
         message_type=MessageType.PONG,
-        flags=0,
+        flags=FLAG_RESPONSE,
         request_id=secrets.token_bytes(16),
         payload=b"second",
     )

@@ -6,7 +6,7 @@ import pytest
 from p2p.protocol.codec import encode_frame
 from p2p.protocol.constants import (
     PROTOCOL_VERSION,
-    MessageType,
+    MessageType, FLAG_RESPONSE,
 )
 from p2p.protocol.frame import Frame
 from p2p.transport.connection import (
@@ -28,7 +28,7 @@ async def test_wrong_request_id_is_rejected():
         wrong_response = Frame(
             version=PROTOCOL_VERSION,
             message_type=MessageType.PONG,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=secrets.token_bytes(16),
             payload=b"",
         )

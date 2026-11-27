@@ -1,6 +1,6 @@
 import asyncio
 import secrets
-
+from p2p.protocol.constants import MessageType, FLAG_RESPONSE
 import pytest
 
 from p2p.protocol.codec import (
@@ -178,7 +178,7 @@ async def test_response_as_request_returns_error():
         invalid_request = Frame(
             version=PROTOCOL_VERSION,
             message_type=MessageType.PONG,
-            flags=0,
+            flags=FLAG_RESPONSE,
             request_id=request_id,
             payload=encode_pong(
                 responder=make_contact(9102),

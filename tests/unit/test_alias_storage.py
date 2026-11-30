@@ -198,3 +198,5 @@ async def test_corrupted_version_journal(tmp_path, identity):
 
     with pytest.raises(AliasStorageError):
         AliasStorage(tmp_path)
+
+

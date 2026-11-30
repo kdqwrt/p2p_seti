@@ -24,10 +24,9 @@ class ProtocolError(Exception):
 
 
 
-def validate_flags(message_type: MessageType, flags: int) -> None:
-    """Проверяет допустимость флагов для типа сообщения."""
 
-    if not isinstance(flags, int) or not 0 <= flags <= 0xFFFF:
+def validate_flags(message_type: MessageType, flags: int) -> None:
+    if type(flags) is not int or not 0 <= flags <= 0xFFFF:
         raise ProtocolError("Invalid flags value")
 
     if flags & FLAG_FRAGMENT:
@@ -43,6 +42,16 @@ def validate_flags(message_type: MessageType, flags: int) -> None:
         MessageType.FIND_VALUE_RESPONSE,
         MessageType.STORE_ALIAS_RESPONSE,
         MessageType.FIND_ALIAS_RESPONSE,
+
+        # Ответы туннельного протокола.
+        MessageType.TUNNEL_BUILD_OK,
+        MessageType.TUNNEL_BUILD_FAIL,
+        MessageType.TUNNEL_ACK,
+        MessageType.APP_ACK,
+        MessageType.TUNNEL_COMMIT_OK,
+
+        MessageType.TUNNEL_HEALTH_ACK,
+        MessageType.TUNNEL_CLOSE_ACK,
     }
 
     request_types = {
@@ -52,6 +61,14 @@ def validate_flags(message_type: MessageType, flags: int) -> None:
         MessageType.FIND_VALUE_REQUEST,
         MessageType.STORE_ALIAS_REQUEST,
         MessageType.FIND_ALIAS_REQUEST,
+
+        # Запросы туннельного протокола.
+        MessageType.TUNNEL_BUILD,
+        MessageType.TUNNEL_DATA,
+        MessageType.TUNNEL_CLOSE,
+        MessageType.APP_MESSAGE,
+        MessageType.TUNNEL_COMMIT,
+        MessageType.TUNNEL_HEALTH_CHECK,
     }
 
     if message_type in request_types:

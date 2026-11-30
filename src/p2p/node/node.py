@@ -22,6 +22,11 @@ from p2p.transport.connection import RpcError, send_request
 from p2p.transport.server import TCPServer
 from p2p.routing.routing_table import RoutingTable
 from p2p.routing.lookup import LookupResult, iterative_lookup
+from p2p.tunnel.route_selector import (
+    RouteSelector,
+    SelectedRoute,
+    RouteSelectionError,
+)
 from p2p.dht.storage import (
     DHTStorage,
     RecordRollbackError,
@@ -73,6 +78,104 @@ from p2p.dht.alias_messages import (
 )
 from p2p.dht.published_alias_registry import PublishedAliasRegistry
 
+from p2p.protocol.constants import FLAG_RESPONSE
+
+from p2p.tunnel.storage import TunnelStorage
+from p2p.tunnel.models import Tunnel
+from p2p.tunnel.relay import TunnelRelay
+from p2p.tunnel.manager import (
+    TunnelManager,
+    TunnelManagerError,
+)
+from p2p.tunnel.messages import (
+    encode_tunnel_message,
+    decode_tunnel_message,
+)
+
+from p2p.tunnel.data_plane import (
+    TunnelDataPlane,
+    TunnelDataError,
+)
+
+from p2p.tunnel.storage import (
+    LocalTunnelEntry,
+    TunnelRole,
+)
+
+from p2p.tunnel.messages import (
+    FORWARD,
+    BACKWARD,
+)
+
+from p2p.tunnel.e2e import (
+    E2EError,
+    E2ESession,
+)
+
+from p2p.tunnel.e2e_handshake import (
+    E2ESessionManager,
+)
+
+from p2p.tunnel.e2e_transport import (
+    E2ETransport,
+)
+
+from p2p.tunnel.app_manager import (
+    ApplicationMessageManager,
+    ApplicationMessageError,
+    ApplicationAckTimeout,
+)
+
+from p2p.tunnel.app_storage import (
+    ApplicationMessageStorage,
+    MessageDirection,
+    StoredMessage,
+)
+
+from p2p.tunnel.health import (
+    TunnelHealthChecker,
+    TunnelHealthError,
+)
+
+from p2p.tunnel.maintenance import (
+    TunnelMaintenance,
+    TunnelHealthStatus,
+)
+
+from p2p.tunnel.closing import (
+    TunnelCloser,
+    TunnelCloseError,
+)
+
+from p2p.tunnel.models import TunnelState
+
+
+
+from p2p.tunnel.switcher import (
+    TunnelSwitcher,
+    TunnelSwitchResult,
+    TunnelSwitchError,
+)
+from p2p.tunnel.pool import (
+    TunnelPool,
+    TunnelPoolError,
+    TunnelPoolStatus,
+)
+
+from p2p.tunnel.pool_controller import (
+    TunnelPoolController,
+    PoolRefillResult,
+)
+
+from p2p.tunnel.recovery import (
+    RouteFailureDetector,
+    TunnelRecovery,
+    TunnelRecoveryController,
+    RecoveryAttemptStatus,
+    TunnelRecoveryError,
+    TunnelRecoveryResult,
+)
+
 logger = logging.getLogger(__name__)
 
 
@@ -87,6 +190,26 @@ class Node:
         allowed_node_ids: set[bytes] | None = None,
     ) -> None:
         self.config = config
+        self.ake_enabled = config.transport_mode == "ake"
+
+        if self.ake_enabled and (
+            tls_client_context is not None
+            or tls_server_context is not None
+        ):
+            raise ValueError(
+                "AKE mode must not use TLS contexts"
+            )
+
+        self.ake_options = (
+            config.get_ake_options()
+            if self.ake_enabled
+            else None
+        )
+
+        self.secure_transport = (
+            self.ake_enabled
+            or tls_client_context is not None
+        )
 
 
         # Защищённый режим запрещает запуск без TLS.
@@ -167,6 +290,183 @@ class Node:
             k_bucket_size=config.k_bucket_size,
         )
 
+        self.route_selector = RouteSelector(
+            local_contact=self.local_contact,
+            lookup=self._lookup_tunnel_candidates,
+            ping=self._verify_tunnel_candidate,
+            relay_count=config.tunnel_relay_count,
+            max_hops=config.tunnel_max_hops,
+            alpha=config.alpha,
+            selection_timeout=config.tunnel_build_timeout,
+        )
+
+        # Общее локальное хранилище туннелей.
+        self.tunnel_storage = TunnelStorage(
+            local_node_id=self.identity.node_id,
+        )
+        self.tunnel_relay: TunnelRelay | None = None
+        self.tunnel_manager: TunnelManager | None = None
+        self.tunnel_data_plane: TunnelDataPlane | None = None
+        self._tunnel_delivery_handler = None
+        self.e2e_sessions: E2ESessionManager | None = None
+        self.e2e_transport: E2ETransport | None = None
+        self._e2e_delivery_handler = None
+        self.app_manager: ApplicationMessageManager | None = None
+        self.app_storage: ApplicationMessageStorage | None = None
+        self._app_delivery_handler = None
+        self.tunnel_health_checker: TunnelHealthChecker | None = None
+        self.tunnel_maintenance: TunnelMaintenance | None = None
+        self.tunnel_closer: TunnelCloser | None = None
+        self._tunnel_maintenance_task: asyncio.Task | None = None
+        self.tunnel_failure_detector: RouteFailureDetector | None = None
+        self.tunnel_recovery: TunnelRecovery | None = None
+        self.tunnel_recovery_controller: TunnelRecoveryController | None = None
+        self.tunnel_switcher: TunnelSwitcher | None = None
+        self.tunnel_pool: TunnelPool | None = None
+        self.tunnel_pool_controller: (
+                TunnelPoolController | None
+        ) = None
+        self._tunnel_pool_tasks: dict[
+            bytes, asyncio.Task
+        ] = {}
+        self._pool_sending_peers: set[bytes] = set()
+        self._tunnel_recovery_tasks: dict[bytes, asyncio.Task] = {}
+        self._tunnel_recovery_peers: dict[
+            bytes, bytes
+        ] = {}
+        self._app_retry_tasks: dict[
+            bytes, asyncio.Task
+        ] = {}
+        self._app_retry_failures: dict[
+            bytes, int
+        ] = {}
+        self._app_retry_next_at: dict[
+            bytes, float
+        ] = {}
+        self._app_retry_batch_size = 100
+        self._app_retry_max_failures = 3
+
+        # Продвинутые туннели доступны только через AKE.
+        if self.ake_enabled:
+            self.tunnel_relay = TunnelRelay(
+                identity=self.identity,
+                storage=self.tunnel_storage,
+                send=self._send_tunnel_rpc,
+                max_hops=config.tunnel_max_hops,
+                max_ttl_seconds=config.tunnel_ttl_seconds,
+                build_timeout=config.tunnel_build_timeout,
+            )
+
+            self.tunnel_manager = TunnelManager(
+                identity=self.identity,
+                storage=self.tunnel_storage,
+                route_selector=self.route_selector,
+                send=self._send_tunnel_rpc,
+                ttl_seconds=config.tunnel_ttl_seconds,
+                build_timeout=config.tunnel_build_timeout,
+            )
+            self.tunnel_data_plane = TunnelDataPlane(
+                storage=self.tunnel_storage,
+                route_provider=self._get_tunnel_data_route,
+                send=self._send_tunnel_rpc,
+                deliver=self._deliver_tunnel_data,
+                ack_timeout=config.tunnel_ack_timeout,
+            )
+            self.e2e_sessions = E2ESessionManager(
+                identity=self.identity,
+                storage=self.tunnel_storage,
+                handshake_timeout=config.tunnel_build_timeout,
+            )
+
+            self.e2e_transport = E2ETransport(
+                sessions=self.e2e_sessions,
+                route_provider=self._get_tunnel_data_route,
+                send=self.send_tunnel_data,
+                deliver=self._deliver_e2e_data,
+            )
+            self.app_storage = ApplicationMessageStorage(
+                path=f"{config.node_state_dir}/messages.sqlite3",
+                local_node_id=self.identity.node_id,
+            )
+            self.app_storage.recover_pending()
+
+            self.app_manager = ApplicationMessageManager(
+                storage=self.tunnel_storage,
+                send=self.send_e2e_data,
+                deliver=self._deliver_app_message,
+                ack_timeout=self.config.tunnel_ack_timeout,
+                message_storage=self.app_storage,
+            )
+
+            self.tunnel_health_checker = TunnelHealthChecker(
+                storage=self.tunnel_storage,
+                route_provider=self._get_tunnel_data_route,
+                send=self._send_tunnel_rpc,
+                timeout=config.tunnel_ack_timeout,
+            )
+
+            self.tunnel_maintenance = TunnelMaintenance(
+                storage=self.tunnel_storage,
+                health_checker=self.tunnel_health_checker,
+                failure_threshold=config.tunnel_failure_threshold,
+                max_parallel_checks=config.alpha,
+            )
+
+            self.tunnel_closer = TunnelCloser(
+                storage=self.tunnel_storage,
+                route_provider=self._get_tunnel_close_route,
+                send=self._send_tunnel_rpc,
+                timeout=config.tunnel_ack_timeout,
+            )
+            self.tunnel_failure_detector = RouteFailureDetector(
+                ping=self._verify_tunnel_candidate,
+                timeout=config.tunnel_ack_timeout,
+                alpha=config.alpha,
+            )
+
+            self.tunnel_recovery = TunnelRecovery(
+                storage=self.tunnel_storage,
+                manager=self.tunnel_manager,
+                detector=self.tunnel_failure_detector,
+                establish_e2e=self.establish_tunnel_e2e,
+                check_e2e=self.is_tunnel_e2e_established,
+                close_tunnel=self.close_tunnel,
+            )
+
+            self.tunnel_recovery_controller = TunnelRecoveryController(
+                recovery=self.tunnel_recovery,
+                max_attempts=config.tunnel_rebuild_attempts,
+                retry_interval=config.tunnel_health_check_interval,
+            )
+
+            self.tunnel_switcher = TunnelSwitcher(
+                storage=self.tunnel_storage,
+                manager=self.tunnel_manager,
+                closer=self.tunnel_closer,
+                app_manager=self.app_manager,
+                check_e2e=self.is_tunnel_e2e_established,
+            )
+            self.tunnel_pool = TunnelPool(
+                storage=self.tunnel_storage,
+                check_e2e=self.is_tunnel_e2e_established,
+                target_size=self.config.tunnel_pool_size,
+            )
+
+            self.tunnel_pool_controller = TunnelPoolController(
+                pool=self.tunnel_pool,
+                manager=self.tunnel_manager,
+                establish_e2e=self.establish_tunnel_e2e,
+                close_tunnel=self.close_tunnel,
+                retry_interval=(
+                    self.config.tunnel_health_check_interval
+                ),
+                max_retry_interval=max(
+                    60.0,
+                    self.config.tunnel_health_check_interval,
+                ),
+            )
+
+
         self._outbound_peers: set[tuple[str, int]] = set()
         self._pending_verifications: set[bytes] = set()
         self._verification_tasks: set[asyncio.Task] = set()
@@ -213,7 +513,6 @@ class Node:
         self._alias_maintenance_lock = asyncio.Lock()
         self._alias_refresh_lock = asyncio.Lock()
 
-
         self.server = TCPServer(
             host=config.listen_host,
             port=config.listen_port,
@@ -231,24 +530,55 @@ class Node:
             ssl_context=self.tls_server_context,
             allowed_node_ids=self.allowed_node_ids,
             replay_db_path=f"{config.node_state_dir}/replay.sqlite3",
+            ake_identity=(
+                self.identity
+                if self.ake_enabled
+                else None
+            ),
+            ake_options=self.ake_options,
+            on_tunnel_build=(
+                self.tunnel_relay.handle_build
+                if self.tunnel_relay is not None
+                else None
+            ),
+            on_tunnel_commit=(
+                self.tunnel_relay.handle_commit
+                if self.tunnel_relay is not None
+                else None
+            ),
+            on_tunnel_data=(
+                self.tunnel_data_plane.handle_data
+                if self.tunnel_data_plane is not None
+                else None
+            ),
+
+            on_tunnel_health=(
+                self.tunnel_health_checker.handle_check
+                if self.tunnel_health_checker is not None
+                else None
+            ),
+
+            on_tunnel_close=(
+                self.tunnel_closer.handle_close
+                if self.tunnel_closer is not None
+                else None
+            ),
         )
 
-
-
     async def _send_rpc(
-        self,
-        contact: Contact,
-        frame: Frame,
-        *,
-        response_timeout: float | None = None,
+            self,
+            contact: Contact,
+            frame: Frame,
+            *,
+            response_timeout: float | None = None,
     ) -> Frame:
-        """Отправляет RPC с проверкой TLS-идентичности узла."""
 
         validate_contact(contact)
 
-        # В защищённом режиме проверяем,
-        # что адресат входит в разрешённый список.
-        if self.tls_client_context is not None:
+        if (
+                self.secure_transport
+                and self.allowed_node_ids is not None
+        ):
             if contact.node_id not in self.allowed_node_ids:
                 raise RpcError(
                     "Destination NodeID is not authorized"
@@ -269,10 +599,165 @@ class Node:
             ssl_context=self.tls_client_context,
             expected_node_id=(
                 contact.node_id
-                if self.tls_client_context is not None
+                if self.secure_transport
                 else None
             ),
+            ake_identity=(
+                self.identity
+                if self.ake_enabled
+                else None
+            ),
+            ake_options=self.ake_options,
         )
+
+    async def _send_tunnel_rpc(
+        self,
+        contact: Contact,
+        message_type: MessageType,
+        payload: dict,
+    ) -> tuple[MessageType, dict]:
+        """Отправляет туннельный RPC через AKE."""
+
+        if not self.ake_enabled:
+            raise RpcError(
+                "Tunnel RPC requires AKE transport"
+            )
+
+        expected_responses = {
+            MessageType.TUNNEL_BUILD: (
+                MessageType.TUNNEL_BUILD_OK,
+                MessageType.TUNNEL_BUILD_FAIL,
+            ),
+
+            MessageType.TUNNEL_COMMIT: (
+                MessageType.TUNNEL_COMMIT_OK,
+                MessageType.TUNNEL_BUILD_FAIL,
+            ),
+
+            MessageType.TUNNEL_DATA: (
+                MessageType.TUNNEL_ACK,
+            ),
+            MessageType.TUNNEL_HEALTH_CHECK: (
+                MessageType.TUNNEL_HEALTH_ACK,
+            ),
+
+            MessageType.TUNNEL_CLOSE: (
+                MessageType.TUNNEL_CLOSE_ACK,
+            ),
+        }
+
+        if message_type not in expected_responses:
+            raise RpcError(
+                "Unsupported tunnel RPC request"
+            )
+
+        validate_contact(contact)
+
+        if contact.node_id == self.identity.node_id:
+            raise RpcError(
+                "Cannot send tunnel RPC to local node"
+            )
+
+        request_id = secrets.token_bytes(16)
+
+        request = Frame(
+            version=self.config.protocol_version,
+            message_type=message_type,
+            flags=0,
+            request_id=request_id,
+            payload=encode_tunnel_message(
+                message_type,
+                payload,
+            ),
+        )
+
+        logger.info(
+            "local_node=%s event=tunnel_rpc_sent "
+            "peer_node_id=%s message_type=%s "
+            "tunnel_id=%s rpc_id=%s",
+            self.local_node_label,
+            contact.node_id.hex(),
+            message_type.name,
+            payload["tunnel_id"].hex(),
+            request_id.hex(),
+        )
+
+        response_timeout = (
+            self.config.tunnel_ack_timeout
+            if message_type in {
+                MessageType.TUNNEL_DATA,
+                MessageType.TUNNEL_HEALTH_CHECK,
+                MessageType.TUNNEL_CLOSE,
+            }
+            else self.config.tunnel_build_timeout
+        )
+
+        response = await self._send_rpc(
+            contact=contact,
+            frame=request,
+            response_timeout=response_timeout,
+        )
+
+        if response.request_id != request_id:
+            raise RpcError(
+                "Tunnel RPC request_id mismatch"
+            )
+
+        if response.flags != FLAG_RESPONSE:
+            raise RpcError(
+                "Invalid tunnel RPC response flags"
+            )
+
+        if (
+            response.message_type
+            not in expected_responses[message_type]
+        ):
+            raise RpcError(
+                "Unexpected tunnel RPC response: "
+                f"{response.message_type.name}"
+            )
+
+        try:
+            result = decode_tunnel_message(
+                response.message_type,
+                response.payload,
+            )
+
+        except PayloadError as exc:
+            raise RpcError(
+                "Invalid tunnel RPC response payload"
+            ) from exc
+
+        if result["tunnel_id"] != payload["tunnel_id"]:
+            raise RpcError(
+                "Tunnel RPC TunnelID mismatch"
+            )
+
+        if message_type == MessageType.TUNNEL_DATA:
+            if result["packet_id"] != payload["packet_id"]:
+                raise RpcError(
+                    "Tunnel RPC PacketID mismatch"
+                )
+
+        if message_type == MessageType.TUNNEL_HEALTH_CHECK:
+            if result["probe_id"] != payload["probe_id"]:
+                raise RpcError(
+                    "Tunnel RPC ProbeID mismatch"
+                )
+
+        logger.info(
+            "local_node=%s event=tunnel_rpc_received "
+            "peer_node_id=%s message_type=%s "
+            "tunnel_id=%s rpc_id=%s",
+            self.local_node_label,
+            contact.node_id.hex(),
+            response.message_type.name,
+            result["tunnel_id"].hex(),
+            request_id.hex(),
+        )
+
+        return response.message_type, result
+
 
 
     async def start(self) -> None:
@@ -311,6 +796,11 @@ class Node:
             self.config.alpha,
         )
 
+        logger.info(
+            "local_node=%s event=transport_mode mode=%s",
+            self.local_node_label,
+            self.config.transport_mode,
+        )
         await self._bootstrap()
 
 
@@ -331,12 +821,91 @@ class Node:
                 name=f"routing-refresh-{self.local_node_label}",
             )
 
+        if self.tunnel_maintenance is not None:
+
+            if (
+                    self._tunnel_maintenance_task is None
+                    or self._tunnel_maintenance_task.done()
+            ):
+                self._tunnel_maintenance_task = asyncio.create_task(
+                    self._tunnel_maintenance_loop(),
+                    name=(
+                        f"tunnel-maintenance-"
+                        f"{self.local_node_label}"
+                    ),
+                )
+
 
     async def run(self) -> None:
 
         await self.server.serve_forever()
 
     async def stop(self) -> None:
+
+        if self._tunnel_maintenance_task is not None:
+            self._tunnel_maintenance_task.cancel()
+
+            await asyncio.gather(
+                self._tunnel_maintenance_task,
+                return_exceptions=True,
+            )
+
+            self._tunnel_maintenance_task = None
+
+            # Останавливаем фоновые задачи пополнения пулов.
+            pool_tasks = tuple(
+                self._tunnel_pool_tasks.values()
+            )
+
+            for task in pool_tasks:
+                task.cancel()
+
+            if pool_tasks:
+                await asyncio.gather(
+                    *pool_tasks,
+                    return_exceptions=True,
+                )
+
+            self._tunnel_pool_tasks.clear()
+
+        # Останавливаем фоновые задачи восстановления.
+        recovery_tasks = tuple(
+            self._tunnel_recovery_tasks.values()
+        )
+
+        for task in recovery_tasks:
+            task.cancel()
+
+        if recovery_tasks:
+            await asyncio.gather(
+                *recovery_tasks,
+                return_exceptions=True,
+            )
+
+        self._tunnel_recovery_tasks.clear()
+        self._tunnel_recovery_peers.clear()
+
+        # Останавливаем фоновые повторные отправки.
+
+        retry_tasks = tuple(
+            self._app_retry_tasks.values()
+        )
+
+        for task in retry_tasks:
+            task.cancel()
+
+        if retry_tasks:
+
+            await asyncio.gather(
+                *retry_tasks,
+                return_exceptions=True,
+            )
+
+        self._app_retry_tasks.clear()
+
+        self._app_retry_failures.clear()
+
+        self._app_retry_next_at.clear()
 
 
         # Останавливаем независимый рефреш маршрутизации.
@@ -370,6 +939,11 @@ class Node:
                 return_exceptions=True,
             )
 
+        if self.app_manager is not None:
+            await self.app_manager.close()
+
+        if self.e2e_transport is not None:
+            await self.e2e_transport.close()
         await self.server.stop()
 
         logger.info(
@@ -458,14 +1032,34 @@ class Node:
 
 
 
+
     async def ping(
-            self,
-            host: str,
-            port: int,
-            *,
-            update_routing: bool = True,
-            expected_node_id: bytes | None = None,
+        self,
+        host: str,
+        port: int,
+        *,
+        update_routing: bool = True,
+        expected_node_id: bytes | None = None,
     ) -> float:
+
+        # Для защищённого транспорта необходимо
+        # заранее знать ожидаемый NodeID адресата.
+        if self.secure_transport:
+            if (
+                not isinstance(expected_node_id, bytes)
+                or len(expected_node_id) != 32
+            ):
+                raise RpcError(
+                    "Expected NodeID is required for secure PING"
+                )
+
+            if (
+                self.allowed_node_ids is not None
+                and expected_node_id not in self.allowed_node_ids
+            ):
+                raise RpcError(
+                    "Destination NodeID is not authorized"
+                )
 
         request_id = secrets.token_bytes(16)
         timestamp_ms = int(time.time() * 1000)
@@ -487,17 +1081,6 @@ class Node:
 
         self._outbound_peers.add((host, port))
 
-        if self.tls_client_context is not None:
-            if expected_node_id is None:
-                raise RpcError(
-                    "Expected NodeID is required for secure PING"
-                )
-
-            if expected_node_id not in self.allowed_node_ids:
-                raise RpcError(
-                    "Destination NodeID is not authorized"
-                )
-
         response = await send_request(
             host=host,
             port=port,
@@ -510,9 +1093,15 @@ class Node:
             ssl_context=self.tls_client_context,
             expected_node_id=(
                 expected_node_id
-                if self.tls_client_context is not None
+                if self.secure_transport
                 else None
             ),
+            ake_identity=(
+                self.identity
+                if self.ake_enabled
+                else None
+            ),
+            ake_options=self.ake_options,
         )
 
         elapsed_ms = (time.perf_counter() - started) * 1000
@@ -525,6 +1114,7 @@ class Node:
 
         try:
             pong = decode_pong(response.payload)
+
         except PayloadError as exc:
             raise RpcError(
                 f"Invalid PONG payload: {exc}"
@@ -535,10 +1125,10 @@ class Node:
                 "PONG contains unexpected ping_timestamp_ms"
             )
 
-
         try:
             remote_contact = pong["responder"]
             validate_contact(remote_contact)
+
         except (PayloadError, KeyError, TypeError) as exc:
             raise RpcError(
                 f"Invalid responder contact: {exc}"
@@ -554,8 +1144,8 @@ class Node:
             raise RpcError("Cannot add local node as remote peer")
 
         if (
-                expected_node_id is not None
-                and remote_contact.node_id != expected_node_id
+            expected_node_id is not None
+            and remote_contact.node_id != expected_node_id
         ):
             raise RpcError("Unexpected responder NodeID")
 
@@ -569,7 +1159,9 @@ class Node:
                         update_routing=False,
                         expected_node_id=contact.node_id,
                     )
+
                     return True
+
                 except (OSError, RpcError):
                     return False
 
@@ -588,9 +1180,6 @@ class Node:
                 self.routing_table.size(),
             )
 
-
-
-
         logger.info(
             "local_node=%s direction=RPC connection_id=- "
             "rpc_id=%s event=ping_success peer=%s:%d rtt_ms=%.2f",
@@ -602,6 +1191,7 @@ class Node:
         )
 
         return elapsed_ms
+
 
 
 
@@ -1498,6 +2088,7 @@ class Node:
 
 
 
+
     async def _bootstrap(self) -> None:
 
         if not self.config.bootstrap_peers:
@@ -1506,14 +2097,13 @@ class Node:
 
         successful_peers = 0
 
-
         for peer in self.config.bootstrap_peers:
             host = peer["host"]
             port = peer["port"]
 
             expected_node_id = None
 
-            if self.tls_client_context is not None:
+            if self.secure_transport:
                 node_id_hex = peer.get("node_id")
 
                 if node_id_hex is None:
@@ -1522,9 +2112,23 @@ class Node:
                         f"for {host}:{port}"
                     )
 
-                expected_node_id = bytes.fromhex(node_id_hex)
+                try:
+                    expected_node_id = bytes.fromhex(node_id_hex)
 
-                if expected_node_id not in self.allowed_node_ids:
+                except (ValueError, TypeError) as exc:
+                    raise ValueError(
+                        f"Invalid bootstrap NodeID for {host}:{port}"
+                    ) from exc
+
+                if len(expected_node_id) != 32:
+                    raise ValueError(
+                        "Bootstrap NodeID must be 32 bytes"
+                    )
+
+                if (
+                    self.allowed_node_ids is not None
+                    and expected_node_id not in self.allowed_node_ids
+                ):
                     raise ValueError(
                         "Bootstrap NodeID is not authorized: "
                         f"{expected_node_id.hex()}"
@@ -1542,6 +2146,7 @@ class Node:
                     port=port,
                     expected_node_id=expected_node_id,
                 )
+
                 successful_peers += 1
 
             except (OSError, RpcError) as exc:
@@ -1558,6 +2163,7 @@ class Node:
                 "reason=no_available_peers",
                 self.local_node_label,
             )
+
             return
 
         logger.info(
@@ -1581,6 +2187,7 @@ class Node:
             result.iterations,
             result.duration_ms,
         )
+
 
 
     async def store_alias(
@@ -1939,5 +2546,2062 @@ class Node:
 
         return records
 
+        # async def _lookup_tunnel_candidates(
+        #         self,
+        #         target_node_id: bytes,
+        # ) -> LookupResult:
+        #     """Поиск кандидатов для туннеля через DHT."""
+        #
+        #     return await self.lookup_node(
+        #         target_node_id,
+        #         candidate_limit=max(
+        #             self.config.k_bucket_size,
+        #             self.config.tunnel_relay_count * 2 + 2,
+        #         ),
+        #     )
+        #
+        # async def _verify_tunnel_candidate(
+        #         self,
+        #         contact: Contact,
+        # ) -> bool:
+        #     """Проверка доступности участника туннеля."""
+        #
+        #     if not self.ake_enabled:
+        #         return False
+        #
+        #     try:
+        #         await self.ping(
+        #             host=contact.host,
+        #             port=contact.port,
+        #             expected_node_id=contact.node_id,
+        #             update_routing=False,
+        #         )
+        #
+        #         return True
+        #
+        #     except asyncio.CancelledError:
+        #         raise
+        #
+        #     except (
+        #             OSError,
+        #             RpcError,
+        #             PayloadError,
+        #             TimeoutError,
+        #     ):
+        #         return False
+        #
+        # async def select_tunnel_route(
+        #         self,
+        #         destination_node_id: bytes,
+        #         *,
+        #         excluded_node_ids: set[bytes] | None = None,
+        # ) -> SelectedRoute:
+        #     """Выбирает маршрут защищённого туннеля."""
+        #
+        #     if not self.ake_enabled:
+        #         raise RouteSelectionError(
+        #             "Advanced tunnels require AKE transport"
+        #         )
+        #
+        #     return await self.route_selector.select_route(
+        #         destination_node_id,
+        #         excluded_node_ids=excluded_node_ids,
+        #     )
+        #
+        # return records
 
+    async def _lookup_tunnel_candidates(
+        self,
+        target_node_id: bytes,
+    ) -> LookupResult:
+        """Поиск кандидатов для туннеля через DHT."""
+
+        return await self.lookup_node(
+            target_node_id,
+            candidate_limit=max(
+                self.config.k_bucket_size,
+                self.config.tunnel_relay_count * 2 + 2,
+            ),
+        )
+
+    async def _verify_tunnel_candidate(
+        self,
+        contact: Contact,
+    ) -> bool:
+        """Проверка доступности участника туннеля."""
+
+        if not self.ake_enabled:
+            return False
+
+        try:
+            await self.ping(
+                host=contact.host,
+                port=contact.port,
+                expected_node_id=contact.node_id,
+                update_routing=False,
+            )
+
+            return True
+
+        except asyncio.CancelledError:
+            raise
+
+        except (
+            OSError,
+            RpcError,
+            PayloadError,
+            TimeoutError,
+        ):
+            return False
+
+    async def select_tunnel_route(
+        self,
+        destination_node_id: bytes,
+        *,
+        excluded_node_ids: set[bytes] | None = None,
+    ) -> SelectedRoute:
+        """Выбирает маршрут защищённого туннеля."""
+
+        if not self.ake_enabled:
+            raise RouteSelectionError(
+                "Advanced tunnels require AKE transport"
+            )
+
+        return await self.route_selector.select_route(
+            destination_node_id,
+            excluded_node_ids=excluded_node_ids,
+        )
+
+    async def build_tunnel(
+        self,
+        destination_node_id: bytes,
+        *,
+        excluded_node_ids: set[bytes] | None = None,
+    ) -> Tunnel:
+        """Строит защищённый многопереходный туннель."""
+
+        if (
+            not self.ake_enabled
+            or self.tunnel_manager is None
+        ):
+            raise TunnelManagerError(
+                "Advanced tunnels require AKE transport"
+            )
+
+        return await self.tunnel_manager.build_tunnel(
+            destination_node_id,
+            excluded_node_ids=excluded_node_ids,
+        )
+
+    def _get_tunnel_data_route(
+            self,
+            tunnel_id: bytes,
+    ) -> SelectedRoute | None:
+        """Возвращает подтверждённый маршрут туннеля."""
+
+        entry = self.tunnel_storage.get(
+            tunnel_id
+        )
+
+        if entry is None or not entry.is_active:
+            return None
+
+        if entry.role == TunnelRole.SOURCE:
+            if self.tunnel_manager is None:
+                return None
+
+            return self.tunnel_manager.get_selected_route(
+                tunnel_id
+            )
+
+        if self.tunnel_relay is None:
+            return None
+
+        request = self.tunnel_relay.get_ready_request(
+            tunnel_id
+        )
+
+        if request is None:
+            return None
+
+        return request.selected
+
+    def set_tunnel_delivery_handler(
+            self,
+            handler,
+    ) -> None:
+        """Регистрирует асинхронный обработчик доставки."""
+
+        if handler is not None and not callable(handler):
+            raise TunnelDataError(
+                "Invalid tunnel delivery handler"
+            )
+
+        self._tunnel_delivery_handler = handler
+
+    async def _deliver_tunnel_data(
+            self,
+            entry: LocalTunnelEntry,
+            payload: dict,
+    ) -> bool:
+        """Обрабатывает данные на конечном узле."""
+
+        if entry.role == TunnelRole.RELAY:
+            return False
+
+        if not entry.is_active:
+            return False
+
+        # Низкоуровневый обработчик для тестирования
+        # транспортного уровня.
+        if self._tunnel_delivery_handler is not None:
+
+            accepted = await self._tunnel_delivery_handler(
+                entry,
+                payload,
+            )
+
+            if type(accepted) is not bool:
+                raise TunnelDataError(
+                    "Invalid delivery handler result"
+                )
+
+            return accepted
+
+        # Основной режим: сквозное шифрование.
+        if self.e2e_transport is None:
+            return False
+
+        return await self.e2e_transport.handle_data(
+            entry,
+            payload,
+        )
+
+    async def send_tunnel_data(
+            self,
+            tunnel_id: bytes,
+            ciphertext: bytes,
+            *,
+            direction: str = FORWARD,
+    ) -> bytes:
+        """Передаёт данные через активный туннель."""
+
+        if (
+                not self.ake_enabled
+                or self.tunnel_data_plane is None
+        ):
+            raise TunnelDataError(
+                "Tunnel DATA requires AKE transport"
+            )
+
+        return await self.tunnel_data_plane.send_data(
+            tunnel_id,
+            ciphertext,
+            direction=direction,
+        )
+
+    def set_e2e_delivery_handler(
+        self,
+        handler,
+    ) -> None:
+        """Регистрирует обработчик расшифрованных данных."""
+
+        if handler is not None and not callable(handler):
+            raise E2EError(
+                "Invalid E2E delivery handler"
+            )
+
+        self._e2e_delivery_handler = handler
+
+    async def _deliver_e2e_data(
+            self,
+            entry,
+            plaintext: bytes,
+    ) -> bool:
+        """Обрабатывает расшифрованные E2E-данные."""
+
+        if entry.role == TunnelRole.RELAY:
+            return False
+
+        if not entry.is_active:
+            return False
+
+        # Низкоуровневый обработчик сохраняется
+        # для существующих E2E-тестов.
+        if self._e2e_delivery_handler is not None:
+            accepted = await self._e2e_delivery_handler(
+                entry,
+                plaintext,
+            )
+
+            return accepted is True
+
+        # Обычный прикладной обмен.
+        if self.app_manager is None:
+            return False
+
+        return await self.app_manager.handle_data(
+            entry,
+            plaintext,
+        )
+
+    async def establish_tunnel_e2e(
+        self,
+        tunnel_id: bytes,
+    ) -> E2ESession:
+        """Устанавливает сквозную сессию через туннель."""
+
+        if (
+            not self.ake_enabled
+            or self.e2e_transport is None
+        ):
+            raise E2EError(
+                "E2E requires AKE transport"
+            )
+
+        return await self.e2e_transport.establish(
+            tunnel_id
+        )
+
+    def is_tunnel_e2e_established(
+        self,
+        tunnel_id: bytes,
+    ) -> bool:
+        """Проверяет наличие активной E2E-сессии."""
+
+        if self.e2e_sessions is None:
+            return False
+
+        return self.e2e_sessions.is_established(
+            tunnel_id
+        )
+
+    async def send_e2e_data(
+        self,
+        tunnel_id: bytes,
+        plaintext: bytes,
+    ) -> bytes:
+        """Шифрует и отправляет данные через туннель."""
+
+        if (
+            not self.ake_enabled
+            or self.e2e_transport is None
+        ):
+            raise E2EError(
+                "E2E requires AKE transport"
+            )
+
+        return await self.e2e_transport.send_data(
+            tunnel_id,
+            plaintext,
+        )
+
+    def cleanup_e2e_sessions(self) -> None:
+        """Очищает недействительные E2E-сессии."""
+
+        if self.e2e_transport is not None:
+            self.e2e_transport.cleanup()
+
+
+    def set_app_delivery_handler(
+        self,
+        handler,
+    ) -> None:
+        """Устанавливает обработчик прикладных сообщений."""
+
+        if handler is not None and not callable(handler):
+            raise TypeError(
+                "Application delivery handler must be callable"
+            )
+
+        self._app_delivery_handler = handler
+
+    async def _deliver_app_message(
+        self,
+        entry,
+        message: dict,
+    ) -> bool:
+        """Передаёт прикладное сообщение получателю."""
+
+        if entry.role == TunnelRole.RELAY:
+            return False
+
+        if not entry.is_active:
+            return False
+
+        if self._app_delivery_handler is None:
+            return False
+
+        accepted = await self._app_delivery_handler(
+            entry,
+            message,
+        )
+
+        return accepted is True
+
+    async def send_app_message(
+            self,
+            tunnel_id: bytes,
+            content: bytes,
+            *,
+            message_id: bytes | None = None,
+    ) -> dict:
+        """Отправляет сообщение через актуальный защищённый туннель."""
+
+        if (
+                not self.ake_enabled
+                or self.app_manager is None
+        ):
+            raise ApplicationMessageError(
+                "Application messages require AKE transport"
+            )
+
+        resolved_id = self._resolve_app_tunnel_id(
+            tunnel_id
+        )
+
+        return await self.app_manager.send_message(
+            resolved_id,
+            content,
+            message_id=message_id,
+        )
+
+    def cleanup_app_messages(self) -> None:
+        """Очищает ожидания ACK неактивных туннелей."""
+
+        if self.app_manager is not None:
+            self.app_manager.cleanup()
+
+    def get_message_history(
+        self,
+        *,
+        peer_node_id: bytes | None = None,
+        direction: MessageDirection | None = None,
+        limit: int = 100,
+    ) -> tuple[StoredMessage, ...]:
+        """Возвращает локальную историю переписки."""
+
+        if self.app_manager is None:
+            raise ApplicationMessageError(
+                "Application history is unavailable"
+            )
+
+        return self.app_manager.history(
+            peer_node_id=peer_node_id,
+            direction=direction,
+            limit=limit,
+        )
+
+    def _get_tunnel_close_route(
+            self,
+            tunnel_id: bytes,
+    ) -> SelectedRoute | None:
+        """Возвращает маршрут для закрытия туннеля."""
+
+        entry = self.tunnel_storage.get(
+            tunnel_id
+        )
+
+        if (
+                entry is None
+                or entry.state == TunnelState.DEAD
+                or entry.is_expired()
+        ):
+            return None
+
+        if entry.role == TunnelRole.SOURCE:
+
+            if self.tunnel_manager is None:
+                return None
+
+            return self.tunnel_manager.get_selected_route(
+                tunnel_id
+            )
+
+        if self.tunnel_relay is None:
+            return None
+
+        return self.tunnel_relay.get_close_route(
+            tunnel_id
+        )
+
+    async def check_tunnel_health(
+            self,
+            tunnel_id: bytes,
+    ) -> bool:
+        """Проверяет доступность всей цепочки туннеля."""
+
+        if (
+                not self.ake_enabled
+                or self.tunnel_health_checker is None
+        ):
+            raise TunnelHealthError(
+                "Tunnel health check requires AKE transport"
+            )
+
+        return await self.tunnel_health_checker.check(
+            tunnel_id
+        )
+
+    def get_tunnel_health_status(
+            self,
+            tunnel_id: bytes,
+    ) -> TunnelHealthStatus | None:
+        """Возвращает статистику проверок туннеля."""
+
+        if self.tunnel_maintenance is None:
+            return None
+
+        return self.tunnel_maintenance.get_status(
+            tunnel_id
+        )
+
+    def cleanup_tunnel_resources(self) -> None:
+        """Освобождает ресурсы завершённых туннелей."""
+
+        if self.tunnel_closer is not None:
+            self.tunnel_closer.cleanup_expired()
+
+        if self.tunnel_manager is not None:
+            self.tunnel_manager.cleanup_routes()
+
+        if self.tunnel_relay is not None:
+            self.tunnel_relay.cleanup_ready()
+
+        if self.tunnel_maintenance is not None:
+            self.tunnel_maintenance.cleanup_statuses()
+
+        self.cleanup_e2e_sessions()
+
+        self.cleanup_app_messages()
+
+        if self.tunnel_pool is not None:
+            self.tunnel_pool.cleanup()
+
+        if self.tunnel_pool_controller is not None:
+            self.tunnel_pool_controller.cleanup()
+
+    async def close_tunnel(
+            self,
+            tunnel_id: bytes,
+            *,
+            reason: str = "close_requested",
+    ) -> bool:
+        """Закрывает туннель со стороны источника."""
+
+        if (
+                not self.ake_enabled
+                or self.tunnel_closer is None
+        ):
+            raise TunnelCloseError(
+                "Tunnel close requires AKE transport"
+            )
+
+        try:
+            return await self.tunnel_closer.close_tunnel(
+                tunnel_id,
+                reason=reason,
+            )
+
+        finally:
+            self.cleanup_tunnel_resources()
+
+    async def maintain_tunnels(self) -> None:
+
+        if self.tunnel_maintenance is None:
+            return
+
+        self.cleanup_tunnel_resources()
+
+        try:
+            await self.tunnel_maintenance.run_once()
+            self._cleanup_app_retry_statuses()
+            self._schedule_tunnel_recoveries()
+            self._schedule_app_retries()
+            self._schedule_tunnel_pool_refills()
+
+        finally:
+            self.cleanup_tunnel_resources()
+
+    async def _tunnel_maintenance_loop(self) -> None:
+        """Независимый цикл обслуживания туннелей."""
+
+        logger.info(
+            "local_node=%s "
+            "event=tunnel_maintenance_started",
+            self.local_node_label,
+        )
+
+        try:
+            while True:
+
+                await asyncio.sleep(
+                    self.config.tunnel_health_check_interval
+                )
+
+                try:
+                    await self.maintain_tunnels()
+
+                except asyncio.CancelledError:
+                    raise
+
+                except Exception:
+                    logger.exception(
+                        "local_node=%s "
+                        "event=tunnel_maintenance_error",
+                        self.local_node_label,
+                    )
+
+        except asyncio.CancelledError:
+
+            logger.info(
+                "local_node=%s "
+                "event=tunnel_maintenance_stopped",
+                self.local_node_label,
+            )
+
+            raise
+
+    def get_tunnel_recovery_status(
+            self,
+            tunnel_id: bytes,
+    ) -> RecoveryAttemptStatus | None:
+        """Возвращает состояние восстановления туннеля."""
+
+        if self.tunnel_recovery_controller is None:
+            return None
+
+        return self.tunnel_recovery_controller.get_status(
+            tunnel_id
+        )
+
+    def is_tunnel_recovering(
+            self,
+            tunnel_id: bytes,
+    ) -> bool:
+        """Проверяет, выполняется ли восстановление."""
+
+        task = self._tunnel_recovery_tasks.get(
+            tunnel_id
+        )
+
+        if task is not None and not task.done():
+            return True
+
+        if self.tunnel_recovery is None:
+            return False
+
+        return self.tunnel_recovery.is_recovering(
+            tunnel_id
+        )
+
+    def resolve_tunnel_id(
+            self,
+            tunnel_id: bytes,
+    ) -> bytes:
+        """Возвращает актуальный TunnelID с учётом замен."""
+
+        if self.tunnel_switcher is None:
+            return tunnel_id
+
+        return self.tunnel_switcher.resolve_tunnel_id(
+            tunnel_id
+        )
+
+    def get_active_replacement(
+            self,
+            tunnel_id: bytes,
+    ) -> bytes | None:
+        """Возвращает активную защищённую замену."""
+
+        if self.tunnel_switcher is None:
+            return None
+
+        return self.tunnel_switcher.get_active_replacement(
+            tunnel_id
+        )
+
+    async def _find_pool_replacement(
+            self,
+            tunnel_id: bytes,
+    ) -> TunnelRecoveryResult | None:
+        """Ищет готовый защищённый резервный туннель."""
+
+        if (
+                self.tunnel_pool is None
+                or self.tunnel_manager is None
+                or self.tunnel_failure_detector is None
+                or self.tunnel_switcher is None
+        ):
+            return None
+
+        old_entry = self.tunnel_storage.get(tunnel_id)
+
+        if (
+                old_entry is None
+                or old_entry.role != TunnelRole.SOURCE
+                or old_entry.state != TunnelState.DEGRADED
+                or old_entry.is_expired()
+        ):
+            return None
+
+        destination = (
+            old_entry.tunnel.route.destination_node_id
+        )
+
+        if not self.tunnel_pool.is_registered(destination):
+            return None
+
+        candidates = self.tunnel_pool.get_active_entries(
+            destination
+        )
+
+        if not candidates:
+            return None
+
+        old_route = self.tunnel_manager.get_selected_route(
+            tunnel_id
+        )
+
+        if old_route is None:
+            return None
+
+        diagnosis = await self.tunnel_failure_detector.diagnose(
+            old_route
+        )
+
+        if not diagnosis.destination_available:
+            return None
+
+        if (
+                self.tunnel_storage.get(tunnel_id)
+                is not old_entry
+                or old_entry.state != TunnelState.DEGRADED
+                or old_entry.is_expired()
+        ):
+            return None
+
+        for candidate in self.tunnel_pool.get_active_entries(
+                destination
+        ):
+            candidate_id = candidate.tunnel_id
+
+            if candidate_id == tunnel_id:
+                continue
+
+            if (
+                    set(candidate.tunnel.route.relay_node_ids)
+                    & diagnosis.excluded_node_ids
+            ):
+                continue
+
+            if not self.is_tunnel_e2e_established(candidate_id):
+                continue
+
+            if (
+                    self.tunnel_switcher.resolve_tunnel_id(
+                        candidate_id
+                    ) != candidate_id
+            ):
+                continue
+
+            # Проверяем реальную доступность маршрута,
+            # а не только сохранённое состояние ACTIVE.
+            if not await self.check_tunnel_health(candidate_id):
+                continue
+
+            if (
+                    self.tunnel_storage.get(candidate_id)
+                    is not candidate
+                    or not candidate.is_active
+                    or not self.is_tunnel_e2e_established(
+                        candidate_id
+                    )
+            ):
+                continue
+
+            if (
+                    self.tunnel_storage.get(tunnel_id)
+                    is not old_entry
+                    or old_entry.state != TunnelState.DEGRADED
+                    or old_entry.is_expired()
+            ):
+                return None
+
+            logger.info(
+                "event=tunnel_pool_reserve_selected "
+                "old_tunnel_id=%s new_tunnel_id=%s "
+                "destination=%s",
+                tunnel_id.hex(),
+                candidate_id.hex(),
+                destination.hex(),
+            )
+
+            return TunnelRecoveryResult(
+                old_tunnel_id=tunnel_id,
+                new_tunnel=candidate.tunnel,
+                diagnosis=diagnosis,
+            )
+
+        return None
+
+    async def _recover_degraded_tunnel(
+            self,
+            tunnel_id: bytes,
+    ) -> None:
+        if (
+                self.tunnel_recovery_controller is None
+                or self.tunnel_switcher is None
+        ):
+            return
+        result = None
+        reused_reserve = False
+
+        try:
+
+            logger.info(
+                "local_node=%s "
+                "event=tunnel_recovery_task_started "
+                "tunnel_id=%s",
+                self.local_node_label,
+                tunnel_id.hex(),
+            )
+            result = await self._find_pool_replacement(
+                tunnel_id
+            )
+
+            if result is not None:
+                reused_reserve = True
+
+                logger.info(
+                    "event=tunnel_recovery_using_reserve "
+                    "old_tunnel_id=%s new_tunnel_id=%s",
+                    result.old_tunnel_id.hex(),
+                    result.new_tunnel_id.hex(),
+                )
+
+            else:
+                result = (
+                    await self.tunnel_recovery_controller.attempt(
+                        tunnel_id
+                    )
+                )
+
+            if result is None:
+                return
+
+            switch_result = await self.tunnel_switcher.switch(
+                result
+            )
+
+            logger.info(
+                "local_node=%s "
+                "event=tunnel_recovery_task_completed "
+                "old_tunnel_id=%s new_tunnel_id=%s "
+                "remote_close_confirmed=%s "
+                "retry_error=%s",
+                self.local_node_label,
+                switch_result.old_tunnel_id.hex(),
+                switch_result.new_tunnel_id.hex(),
+                switch_result.remote_close_confirmed,
+                switch_result.retry_error,
+            )
+            if switch_result.retry_result is not None:
+                retry = switch_result.retry_result
+
+                logger.info(
+                    "event=tunnel_recovery_message_retry_result "
+                    "tunnel_id=%s "
+                    "delivered=%d failed=%d skipped=%d",
+                    switch_result.new_tunnel_id.hex(),
+                    retry.delivered_count,
+                    retry.failed_count,
+                    retry.skipped_count,
+                )
+        except asyncio.CancelledError:
+            logger.info(
+                "event=tunnel_recovery_task_cancelled "
+                "tunnel_id=%s",
+                tunnel_id.hex(),
+            )
+
+            raise
+        except (TunnelRecoveryError, TunnelSwitchError) as exc:
+            logger.warning(
+                "local_node=%s "
+                "event=tunnel_recovery_task_failed "
+                "tunnel_id=%s error=%s",
+                self.local_node_label,
+                tunnel_id.hex(),
+                exc,
+            )
+        except Exception:
+            logger.exception(
+                "local_node=%s "
+                "event=tunnel_recovery_task_error "
+                "tunnel_id=%s",
+                self.local_node_label,
+                tunnel_id.hex(),
+            )
+        finally:
+            try:
+                if result is not None:
+
+                    if not self._is_recovery_switch_committed(
+                            result.old_tunnel_id,
+                            result.new_tunnel_id,
+                    ):
+                        if not reused_reserve:
+                            await self._discard_failed_replacement(
+                                result.old_tunnel_id,
+                                result.new_tunnel_id,
+                            )
+                        else:
+                            logger.warning(
+                                "event=tunnel_pool_reserve_preserved "
+                                "tunnel_id=%s",
+                                result.new_tunnel_id.hex(),
+                            )
+
+            finally:
+                self.cleanup_tunnel_resources()
+
+    def _on_tunnel_recovery_done(
+            self,
+            tunnel_id: bytes,
+            task: asyncio.Task,
+    ) -> None:
+        """Удаляет завершённую задачу восстановления."""
+
+        current = self._tunnel_recovery_tasks.get(
+            tunnel_id
+        )
+
+        if current is task:
+            self._tunnel_recovery_tasks.pop(
+                tunnel_id,
+                None,
+            )
+
+            self._tunnel_recovery_peers.pop(
+                tunnel_id,
+                None,
+            )
+
+        if task.cancelled():
+            return
+
+        error = task.exception()
+
+        if error is not None:
+            logger.error(
+                "local_node=%s "
+                "event=tunnel_recovery_unhandled_error "
+                "tunnel_id=%s error_type=%s",
+                self.local_node_label,
+                tunnel_id.hex(),
+                type(error).__name__,
+            )
+
+    def _schedule_tunnel_recoveries(self) -> None:
+        """Запускает восстановление деградировавших туннелей."""
+
+        if (
+                not self.ake_enabled
+                or self.tunnel_recovery_controller is None
+                or self.tunnel_switcher is None
+        ):
+            return
+
+        self.tunnel_recovery_controller.cleanup()
+
+        entries = self.tunnel_storage.entries(
+            state=TunnelState.DEGRADED,
+            role=TunnelRole.SOURCE,
+        )
+
+        for entry in entries:
+
+            if (
+                    len(self._tunnel_recovery_tasks)
+                    >= self.config.alpha
+            ):
+                break
+
+            tunnel_id = entry.tunnel_id
+
+            peer_node_id = (
+                entry.tunnel.route.destination_node_id
+            )
+            if peer_node_id in getattr(
+                    self,
+                    "_pool_sending_peers",
+                    set(),
+            ):
+                continue
+
+            if entry.is_expired():
+                continue
+
+            if self.is_tunnel_recovering(tunnel_id):
+                continue
+
+            if peer_node_id in (
+                    self._tunnel_recovery_peers.values()
+            ):
+                continue
+
+            if peer_node_id in self._app_retry_tasks:
+                continue
+
+            if peer_node_id in self._tunnel_pool_tasks:
+                continue
+
+            if self.is_tunnel_pool_refilling(peer_node_id):
+                continue
+
+            if self.tunnel_switcher.is_switching_peer(
+                    peer_node_id
+            ):
+                continue
+
+            if (
+                    self.app_manager is not None
+                    and self.app_manager.is_retrying(
+                peer_node_id
+            )
+            ):
+                continue
+
+            if self.tunnel_switcher.get_replacement(
+                    tunnel_id
+            ) is not None:
+                continue
+
+            if not self.tunnel_recovery_controller.can_attempt(
+                    tunnel_id
+            ):
+                continue
+
+            task = asyncio.create_task(
+                self._recover_degraded_tunnel(
+                    tunnel_id
+                ),
+                name=(
+                    f"tunnel-recovery-"
+                    f"{tunnel_id.hex()}"
+                ),
+            )
+
+            self._tunnel_recovery_tasks[tunnel_id] = task
+
+            self._tunnel_recovery_peers[
+                tunnel_id
+            ] = peer_node_id
+
+            task.add_done_callback(
+                lambda completed, tid=tunnel_id:
+                self._on_tunnel_recovery_done(
+                    tid,
+                    completed,
+                )
+            )
+
+            logger.info(
+                "local_node=%s "
+                "event=tunnel_recovery_scheduled "
+                "tunnel_id=%s",
+                self.local_node_label,
+                tunnel_id.hex(),
+            )
+
+    def _is_recovery_switch_committed(
+            self,
+            old_tunnel_id: bytes,
+            new_tunnel_id: bytes,
+    ) -> bool:
+        """Проверяет, было ли сохранено переключение."""
+
+        if self.tunnel_switcher is None:
+            return False
+
+        replacement = self.tunnel_switcher.get_replacement(
+            old_tunnel_id
+        )
+
+        return (
+                replacement is not None
+                and replacement.new_tunnel_id == new_tunnel_id
+        )
+
+    async def _discard_failed_replacement(
+            self,
+            old_tunnel_id: bytes,
+            new_tunnel_id: bytes,
+    ) -> None:
+        """Закрывает туннель при неудачном переключении."""
+
+        if self._is_recovery_switch_committed(
+                old_tunnel_id,
+                new_tunnel_id,
+        ):
+            return
+
+        if self.tunnel_recovery_controller is not None:
+            self.tunnel_recovery_controller.mark_switch_failed(
+                old_tunnel_id,
+                new_tunnel_id,
+            )
+
+        try:
+
+            if self.tunnel_storage.get(new_tunnel_id) is not None:
+                await self.close_tunnel(
+                    new_tunnel_id,
+                    reason="recovery_switch_failed",
+                )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception:
+
+            logger.exception(
+                "event=tunnel_replacement_close_failed "
+                "old_tunnel_id=%s new_tunnel_id=%s",
+                old_tunnel_id.hex(),
+                new_tunnel_id.hex(),
+            )
+
+        finally:
+
+            entry = self.tunnel_storage.get(
+                new_tunnel_id
+            )
+
+            if entry is not None:
+
+                machine = entry.state_machine
+
+                if entry.state in (
+                        TunnelState.BUILDING,
+                        TunnelState.ACTIVE,
+                        TunnelState.DEGRADED,
+                ):
+                    machine.begin_close(
+                        "recovery_switch_failed"
+                    )
+
+                if entry.state == TunnelState.CLOSING:
+                    machine.finish_close(
+                        "recovery_cleanup_completed"
+                    )
+
+                if entry.state == TunnelState.DEAD:
+                    self.tunnel_storage.remove(
+                        new_tunnel_id
+                    )
+
+            self.cleanup_tunnel_resources()
+
+            logger.info(
+                "event=tunnel_failed_replacement_discarded "
+                "old_tunnel_id=%s new_tunnel_id=%s",
+                old_tunnel_id.hex(),
+                new_tunnel_id.hex(),
+            )
+
+    def _resolve_app_tunnel_id(
+            self,
+            tunnel_id: bytes,
+    ) -> bytes:
+        """Определяет актуальный туннель для отправки сообщения."""
+
+        resolved_id = self.resolve_tunnel_id(
+            tunnel_id
+        )
+
+        entry = self.tunnel_storage.get(
+            resolved_id
+        )
+
+        if entry is None:
+            raise ApplicationMessageError(
+                "Tunnel not found"
+            )
+
+        if entry.role not in (
+                TunnelRole.SOURCE,
+                TunnelRole.DESTINATION,
+        ):
+            raise ApplicationMessageError(
+                "Application messages require a tunnel endpoint"
+            )
+
+        if not entry.is_active:
+            raise ApplicationMessageError(
+                "Tunnel is not active"
+            )
+
+        if not self.is_tunnel_e2e_established(
+                resolved_id
+        ):
+            raise ApplicationMessageError(
+                "Established E2E session is required"
+            )
+
+        if resolved_id != tunnel_id:
+            logger.info(
+                "local_node=%s "
+                "event=app_message_tunnel_redirected "
+                "old_tunnel_id=%s "
+                "new_tunnel_id=%s",
+                self.local_node_label,
+                tunnel_id.hex(),
+                resolved_id.hex(),
+            )
+
+        return resolved_id
+
+    def _get_app_retry_peer(
+        self,
+        entry,
+    ) -> bytes | None:
+        """Определяет удалённую сторону туннеля."""
+
+        route = entry.tunnel.route
+
+        if entry.role == TunnelRole.SOURCE:
+            return route.destination_node_id
+
+        if entry.role == TunnelRole.DESTINATION:
+            return route.source_node_id
+
+        return None
+
+
+    def _can_schedule_app_retry(
+        self,
+        entry,
+        peer_node_id: bytes,
+    ) -> bool:
+        """Проверяет возможность повторной отправки."""
+
+        if self.app_manager is None:
+            return False
+
+        if not entry.is_active:
+            return False
+
+        tunnel_id = entry.tunnel_id
+        if peer_node_id in getattr(
+                self,
+                "_pool_sending_peers",
+                set(),
+        ):
+            return False
+
+        if peer_node_id in self._app_retry_tasks:
+            return False
+
+        if peer_node_id in self._tunnel_pool_tasks:
+            return False
+
+        if self.is_tunnel_pool_refilling(peer_node_id):
+            return False
+
+        if peer_node_id in (
+            self._tunnel_recovery_peers.values()
+        ):
+            return False
+
+        if (
+            self.tunnel_switcher is not None
+            and self.tunnel_switcher.is_switching_peer(
+                peer_node_id
+            )
+        ):
+            return False
+
+        if self.app_manager.is_retrying(
+            peer_node_id
+        ):
+            return False
+
+        if self.app_manager.has_pending_for_peer(
+            peer_node_id
+        ):
+            return False
+
+        if not self.is_tunnel_e2e_established(
+            tunnel_id
+        ):
+            return False
+
+        failures = self._app_retry_failures.get(
+            tunnel_id,
+            0,
+        )
+
+        if failures >= self._app_retry_max_failures:
+            return False
+
+        next_attempt = self._app_retry_next_at.get(
+            tunnel_id,
+            0.0,
+        )
+
+        if time.monotonic() < next_attempt:
+            return False
+
+        return self.app_manager.has_unconfirmed_messages(
+            peer_node_id
+        )
+
+
+    def _record_app_retry_result(
+        self,
+        tunnel_id: bytes,
+        *,
+        successful: bool,
+    ) -> None:
+        """Обновляет состояние повторных отправок."""
+
+        self._app_retry_next_at[tunnel_id] = (
+            time.monotonic()
+            + self.config.tunnel_health_check_interval
+        )
+
+        if successful:
+
+            self._app_retry_failures.pop(
+                tunnel_id,
+                None,
+            )
+
+            return
+
+        failures = (
+            self._app_retry_failures.get(
+                tunnel_id,
+                0,
+            ) + 1
+        )
+
+        self._app_retry_failures[
+            tunnel_id
+        ] = failures
+
+        logger.warning(
+            "event=app_background_retry_failure "
+            "tunnel_id=%s failures=%d limit=%d",
+            tunnel_id.hex(),
+            failures,
+            self._app_retry_max_failures,
+        )
+
+        if failures >= self._app_retry_max_failures:
+
+            logger.warning(
+                "event=app_background_retry_exhausted "
+                "tunnel_id=%s",
+                tunnel_id.hex(),
+            )
+
+
+    async def _run_app_retry(
+        self,
+        tunnel_id: bytes,
+        peer_node_id: bytes,
+    ) -> None:
+        """Обрабатывает одну порцию очереди сообщений."""
+
+        if self.app_manager is None:
+            return
+
+        entry = self.tunnel_storage.get(
+            tunnel_id
+        )
+
+        if entry is None or not entry.is_active:
+            return
+
+        if not self.is_tunnel_e2e_established(
+            tunnel_id
+        ):
+            return
+
+        if self.app_manager.has_pending_for_peer(
+            peer_node_id
+        ):
+            return
+
+        try:
+
+            result = await self.app_manager.retry_unconfirmed(
+                tunnel_id,
+                limit=self._app_retry_batch_size,
+            )
+
+            remaining = (
+                self.app_manager.has_unconfirmed_messages(
+                    peer_node_id
+                )
+            )
+
+            successful = (
+                not result.failed_ids
+                and (
+                    bool(result.delivered_ids)
+                    or not remaining
+                )
+            )
+
+            self._record_app_retry_result(
+                tunnel_id,
+                successful=successful,
+            )
+
+            logger.info(
+                "event=app_background_retry_completed "
+                "tunnel_id=%s recipient=%s "
+                "delivered=%d failed=%d skipped=%d "
+                "remaining=%s",
+                tunnel_id.hex(),
+                peer_node_id.hex(),
+                result.delivered_count,
+                result.failed_count,
+                result.skipped_count,
+                remaining,
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+
+            self._record_app_retry_result(
+                tunnel_id,
+                successful=False,
+            )
+
+            logger.warning(
+                "event=app_background_retry_error "
+                "tunnel_id=%s error_type=%s",
+                tunnel_id.hex(),
+                type(exc).__name__,
+            )
+
+    def _on_app_retry_done(
+        self,
+        peer_node_id: bytes,
+        task: asyncio.Task,
+    ) -> None:
+        """Удаляет завершённую задачу отправки."""
+
+        current = self._app_retry_tasks.get(
+            peer_node_id
+        )
+
+        if current is task:
+
+            self._app_retry_tasks.pop(
+                peer_node_id,
+                None,
+            )
+
+        if task.cancelled():
+            return
+
+        error = task.exception()
+
+        if error is not None:
+
+            logger.error(
+                "event=app_background_retry_unhandled_error "
+                "recipient=%s error_type=%s",
+                peer_node_id.hex(),
+                type(error).__name__,
+            )
+    def _schedule_app_retries(self) -> None:
+        """Планирует повторную отправку сообщений."""
+
+        if (
+            not self.ake_enabled
+            or self.app_manager is None
+        ):
+            return
+
+        entries = self.tunnel_storage.active_entries()
+
+        for entry in entries:
+
+            if (
+                len(self._app_retry_tasks)
+                >= self.config.alpha
+            ):
+                break
+
+            peer_node_id = self._get_app_retry_peer(
+                entry
+            )
+
+            if peer_node_id is None:
+                continue
+
+            if not self._can_schedule_app_retry(
+                entry,
+                peer_node_id,
+            ):
+                continue
+
+            tunnel_id = entry.tunnel_id
+
+            task = asyncio.create_task(
+                self._run_app_retry(
+                    tunnel_id,
+                    peer_node_id,
+                ),
+                name=(
+                    f"app-retry-"
+                    f"{peer_node_id.hex()}"
+                ),
+            )
+
+            self._app_retry_tasks[
+                peer_node_id
+            ] = task
+
+            task.add_done_callback(
+                lambda completed, peer=peer_node_id:
+                self._on_app_retry_done(
+                    peer,
+                    completed,
+                )
+            )
+
+            logger.info(
+                "event=app_background_retry_scheduled "
+                "tunnel_id=%s recipient=%s",
+                tunnel_id.hex(),
+                peer_node_id.hex(),
+            )
+
+
+    def _cleanup_app_retry_statuses(self) -> None:
+        """Удаляет счётчики завершённых туннелей."""
+
+        tunnel_ids = (
+            set(self._app_retry_failures)
+            | set(self._app_retry_next_at)
+        )
+
+        for tunnel_id in tunnel_ids:
+
+            entry = self.tunnel_storage.get(
+                tunnel_id
+            )
+
+            if entry is not None and entry.is_active:
+                continue
+
+            self._app_retry_failures.pop(
+                tunnel_id,
+                None,
+            )
+
+            self._app_retry_next_at.pop(
+                tunnel_id,
+                None,
+            )
+
+    def register_tunnel_pool(
+            self,
+            destination_node_id: bytes,
+    ) -> bool:
+        """Регистрирует пул туннелей до получателя."""
+
+        if self.tunnel_pool is None:
+            raise TunnelPoolError(
+                "Tunnel pools require AKE transport"
+            )
+
+        return self.tunnel_pool.register(
+            destination_node_id
+        )
+
+    def unregister_tunnel_pool(
+            self,
+            destination_node_id: bytes,
+    ) -> bool:
+        """Прекращает обслуживание пула."""
+
+        if self.tunnel_pool is None:
+            raise TunnelPoolError(
+                "Tunnel pools require AKE transport"
+            )
+
+        return self.tunnel_pool.unregister(
+            destination_node_id
+        )
+
+    def get_tunnel_pool_status(
+            self,
+            destination_node_id: bytes,
+    ) -> TunnelPoolStatus:
+        """Возвращает состояние пула."""
+
+        if self.tunnel_pool is None:
+            raise TunnelPoolError(
+                "Tunnel pools require AKE transport"
+            )
+
+        return self.tunnel_pool.get_status(
+            destination_node_id
+        )
+
+    def is_tunnel_pool_refilling(
+            self,
+            destination_node_id: bytes,
+    ) -> bool:
+        """Проверяет выполнение пополнения."""
+
+        if self.tunnel_pool_controller is None:
+            return False
+
+        return self.tunnel_pool_controller.is_refilling(
+            destination_node_id
+        )
+
+    async def refill_tunnel_pool(
+            self,
+            destination_node_id: bytes,
+    ) -> PoolRefillResult:
+        """Пополняет зарегистрированный пул."""
+
+        if self.tunnel_pool_controller is None:
+            raise TunnelPoolError(
+                "Tunnel pools require AKE transport"
+            )
+
+        if destination_node_id in (
+                self._tunnel_recovery_peers.values()
+        ):
+            raise TunnelPoolError(
+                "Tunnel recovery is already running"
+            )
+
+        if (
+                self.tunnel_switcher is not None
+                and self.tunnel_switcher.is_switching_peer(
+            destination_node_id
+        )
+        ):
+            raise TunnelPoolError(
+                "Tunnel switching is already running"
+            )
+
+        if destination_node_id in self._app_retry_tasks:
+            raise TunnelPoolError(
+                "Application retry is already running"
+            )
+
+        if self.app_manager is not None:
+            if self.app_manager.is_retrying(
+                destination_node_id
+            ):
+                raise TunnelPoolError(
+                    "Application retry is already running"
+                )
+
+            if self.app_manager.has_pending_for_peer(
+                destination_node_id
+            ):
+                raise TunnelPoolError(
+                    "Application messages are pending"
+                )
+
+        return await self.tunnel_pool_controller.refill(
+            destination_node_id
+        )
+
+    def select_pool_tunnel(
+            self,
+            destination_node_id: bytes,
+            *,
+            excluded_tunnel_ids: set[bytes] | None = None,
+    ) -> bytes | None:
+        """Выбирает рабочий туннель из пула."""
+
+        if self.tunnel_pool is None:
+            raise TunnelPoolError(
+                "Tunnel pools require AKE transport"
+            )
+
+        return self.tunnel_pool.select_tunnel(
+            destination_node_id,
+            excluded_tunnel_ids=excluded_tunnel_ids,
+        )
+
+    def _mark_pool_tunnel_failed(
+            self,
+            tunnel_id: bytes,
+            *,
+            reason: str = "pool_delivery_failed",
+    ) -> None:
+        """Исключает неисправный туннель из рабочего пула."""
+
+        entry = self.tunnel_storage.get(
+            tunnel_id
+        )
+
+        if entry is None:
+            return
+
+        if entry.role != TunnelRole.SOURCE:
+            return
+
+        if entry.state != TunnelState.ACTIVE:
+            return
+
+        if entry.is_expired():
+            return
+
+        entry.state_machine.mark_degraded(
+            reason
+        )
+
+        if self.e2e_sessions is not None:
+
+            self.e2e_sessions.fail(
+                tunnel_id
+            )
+
+        self.cleanup_tunnel_resources()
+
+        logger.warning(
+            "local_node=%s "
+            "event=tunnel_pool_tunnel_degraded "
+            "tunnel_id=%s reason=%s",
+            self.local_node_label,
+            tunnel_id.hex(),
+            reason,
+        )
+
+    async def send_pool_message(
+            self,
+            destination_node_id: bytes,
+            content: bytes,
+            *,
+            message_id: bytes | None = None,
+    ) -> dict:
+        """Отправляет сообщение с переключением на резерв."""
+
+        if (
+                not self.ake_enabled
+                or self.tunnel_pool is None
+                or self.app_manager is None
+        ):
+            raise TunnelPoolError(
+                "Secure tunnel pool is unavailable"
+            )
+
+        if not self.tunnel_pool.is_registered(
+                destination_node_id
+        ):
+            raise TunnelPoolError(
+                "Destination is not registered"
+            )
+
+        # MessageID создаётся один раз для всех попыток.
+        if message_id is None:
+            message_id = secrets.token_bytes(16)
+
+        if (
+                not isinstance(message_id, bytes)
+                or len(message_id) != 16
+        ):
+            raise ApplicationMessageError(
+                "MessageID must be 16 bytes"
+            )
+
+        # Не допускаем параллельного переключения
+        # нескольких отправок одному получателю.
+        if destination_node_id in self._pool_sending_peers:
+            raise TunnelPoolError(
+                "Pool message delivery is already running"
+            )
+
+        if self.app_manager.is_retrying(
+                destination_node_id
+        ):
+            raise TunnelPoolError(
+                "Application retry is already running"
+            )
+
+        self._pool_sending_peers.add(
+            destination_node_id
+        )
+
+        attempted_ids: set[bytes] = set()
+
+        last_error: Exception | None = None
+
+        try:
+
+            initial_status = self.get_tunnel_pool_status(
+                destination_node_id
+            )
+
+            # Ограничиваем число попыток количеством
+            # доступных туннелей на начало операции.
+            max_attempts = initial_status.active_count
+
+            if max_attempts == 0:
+                raise TunnelPoolError(
+                    "No active secure tunnel in pool"
+                )
+
+            for attempt in range(1, max_attempts + 1):
+
+                tunnel_id = self.select_pool_tunnel(
+                    destination_node_id,
+                    excluded_tunnel_ids=attempted_ids,
+                )
+
+                if tunnel_id is None:
+                    break
+
+                attempted_ids.add(
+                    tunnel_id
+                )
+
+                logger.info(
+                    "local_node=%s "
+                    "event=tunnel_pool_send_attempt "
+                    "destination=%s tunnel_id=%s "
+                    "message_id=%s attempt=%d",
+                    self.local_node_label,
+                    destination_node_id.hex(),
+                    tunnel_id.hex(),
+                    message_id.hex(),
+                    attempt,
+                )
+
+                try:
+
+                    ack = await self.send_app_message(
+                        tunnel_id,
+                        content,
+                        message_id=message_id,
+                    )
+
+                    logger.info(
+                        "event=tunnel_pool_send_success "
+                        "tunnel_id=%s message_id=%s "
+                        "attempt=%d",
+                        tunnel_id.hex(),
+                        message_id.hex(),
+                        attempt,
+                    )
+
+                    return ack
+
+                except asyncio.CancelledError:
+                    raise
+
+                except (
+                        TunnelDataError,
+                        ApplicationAckTimeout,
+                        E2EError,
+                        RpcError,
+                        OSError,
+                        TimeoutError,
+                ) as exc:
+
+                    last_error = exc
+
+                    self._mark_pool_tunnel_failed(
+                        tunnel_id,
+                        reason="pool_delivery_failed",
+                    )
+
+                    logger.warning(
+                        "event=tunnel_pool_send_failed "
+                        "tunnel_id=%s message_id=%s "
+                        "attempt=%d error_type=%s",
+                        tunnel_id.hex(),
+                        message_id.hex(),
+                        attempt,
+                        type(exc).__name__,
+                    )
+
+                    # Следующая итерация использует
+                    # другой защищённый туннель.
+                    continue
+
+            logger.warning(
+                "event=tunnel_pool_send_exhausted "
+                "destination=%s message_id=%s "
+                "attempted=%d",
+                destination_node_id.hex(),
+                message_id.hex(),
+                len(attempted_ids),
+            )
+
+            if last_error is not None:
+                raise last_error
+
+            raise TunnelPoolError(
+                "No usable reserve tunnel remains"
+            )
+
+        finally:
+
+            self._pool_sending_peers.discard(
+                destination_node_id
+            )
+
+            self.cleanup_tunnel_resources()
+    async def _run_tunnel_pool_refill(
+        self,
+        destination_node_id: bytes,
+    ) -> None:
+        """Пополняет пул в фоновой задаче."""
+
+        try:
+            result = await self.refill_tunnel_pool(
+                destination_node_id
+            )
+
+            logger.info(
+                "event=tunnel_pool_background_refill "
+                "destination=%s created=%d ready=%s",
+                destination_node_id.hex(),
+                result.created_count,
+                result.is_ready,
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception:
+            logger.exception(
+                "event=tunnel_pool_background_refill_error "
+                "destination=%s",
+                destination_node_id.hex(),
+            )
+
+        finally:
+            self.cleanup_tunnel_resources()
+
+    def _on_tunnel_pool_refill_done(
+        self,
+        destination_node_id: bytes,
+        task: asyncio.Task,
+    ) -> None:
+        """Удаляет завершённую задачу пополнения."""
+
+        current = self._tunnel_pool_tasks.get(
+            destination_node_id
+        )
+
+        if current is task:
+            self._tunnel_pool_tasks.pop(
+                destination_node_id,
+                None,
+            )
+
+        if task.cancelled():
+            return
+
+        error = task.exception()
+
+        if error is not None:
+            logger.error(
+                "event=tunnel_pool_unhandled_error "
+                "destination=%s error_type=%s",
+                destination_node_id.hex(),
+                type(error).__name__,
+            )
+
+    def _schedule_tunnel_pool_refills(self) -> None:
+        """Планирует автоматическое пополнение пулов."""
+
+        if (
+            not self.ake_enabled
+            or self.tunnel_pool is None
+            or self.tunnel_pool_controller is None
+        ):
+            return
+
+        self.tunnel_pool.cleanup()
+        self.tunnel_pool_controller.cleanup()
+
+        for destination in self.tunnel_pool.destinations:
+
+            if destination in getattr(
+                    self,
+                    "_pool_sending_peers",
+                    set(),
+            ):
+                continue
+
+            if (
+                len(self._tunnel_pool_tasks)
+                >= self.config.alpha
+            ):
+                break
+
+            if destination in self._tunnel_pool_tasks:
+                continue
+
+            if destination in self._tunnel_recovery_peers.values():
+                continue
+
+            if destination in self._app_retry_tasks:
+                continue
+
+            if (
+                self.tunnel_switcher is not None
+                and self.tunnel_switcher.is_switching_peer(
+                    destination
+                )
+            ):
+                continue
+
+            if self.app_manager is not None:
+                if self.app_manager.is_retrying(destination):
+                    continue
+
+                if self.app_manager.has_pending_for_peer(
+                    destination
+                ):
+                    continue
+
+            if not self.tunnel_pool_controller.can_refill(
+                destination
+            ):
+                continue
+
+            task = asyncio.create_task(
+                self._run_tunnel_pool_refill(destination),
+                name=f"tunnel-pool-{destination.hex()}",
+            )
+
+            self._tunnel_pool_tasks[destination] = task
+
+            task.add_done_callback(
+                lambda completed, peer=destination:
+                self._on_tunnel_pool_refill_done(
+                    peer,
+                    completed,
+                )
+            )
+
+            logger.info(
+                "event=tunnel_pool_refill_scheduled "
+                "destination=%s",
+                destination.hex(),
+            )
 

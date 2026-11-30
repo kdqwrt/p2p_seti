@@ -16,6 +16,20 @@ from p2p.identity.tls_context import (
 )
 from p2p.identity.tls_peer import verify_tls_peer
 
+from pathlib import Path
+from p2p.config import NodeConfig
+
+
+CONFIG_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "configs"
+    / "node1.json"
+)
+
+AKE_OPTIONS = NodeConfig.from_file(
+    CONFIG_PATH
+).get_ake_options()
+
 
 @pytest.mark.asyncio
 async def test_real_ake_over_tls(tmp_path):
@@ -48,6 +62,7 @@ async def test_real_ake_over_tls(tmp_path):
                 writer,
                 identity2,
                 identity1.node_id,
+                options=AKE_OPTIONS,
             )
 
             message = await session.receive(reader)
@@ -83,6 +98,7 @@ async def test_real_ake_over_tls(tmp_path):
                 writer,
                 identity1,
                 identity2.node_id,
+                options=AKE_OPTIONS,
             )
 
             await session.send(writer, b"HELLO")
@@ -135,6 +151,7 @@ async def test_ake_rejects_wrong_expected_identity(tmp_path):
                 writer,
                 identity2,
                 identity1.node_id,
+                options=AKE_OPTIONS,
             )
         except (AKEError, ConnectionError):
             pass
@@ -163,6 +180,7 @@ async def test_ake_rejects_wrong_expected_identity(tmp_path):
                     writer,
                     identity1,
                     identity3.node_id,
+                    options=AKE_OPTIONS,
                 )
         finally:
             writer.close()
@@ -197,7 +215,7 @@ async def test_ake_rejects_tamper_and_replay(tmp_path):
     async def handle(reader, writer):
         try:
             session = await server_handshake(
-                reader, writer, identity2, identity1.node_id
+                reader, writer, identity2, identity1.node_id,options=AKE_OPTIONS,
             )
 
             first = await session.receive(reader)
@@ -224,7 +242,7 @@ async def test_ake_rejects_tamper_and_replay(tmp_path):
 
         try:
             session = await client_handshake(
-                reader, writer, identity1, identity2.node_id
+                reader, writer, identity1, identity2.node_id,options=AKE_OPTIONS,
             )
 
             # Первое сообщение корректно.
@@ -232,10 +250,10 @@ async def test_ake_rejects_tamper_and_replay(tmp_path):
 
             from p2p.crypto.ake import _write_packet
 
-            await _write_packet(writer, packet)
+            await _write_packet(writer, packet, AKE_OPTIONS)
 
             # Повтор того же зашифрованного сообщения.
-            await _write_packet(writer, packet)
+            await _write_packet(writer, packet, AKE_OPTIONS)
 
             await asyncio.sleep(0.1)
 
@@ -284,7 +302,7 @@ async def test_ake_rejects_corrupted_ciphertext(tmp_path):
     async def handle(reader, writer):
         try:
             session = await server_handshake(
-                reader, writer, identity2, identity1.node_id
+                reader, writer, identity2, identity1.node_id,options=AKE_OPTIONS,
             )
 
             try:
@@ -311,7 +329,7 @@ async def test_ake_rejects_corrupted_ciphertext(tmp_path):
 
         try:
             session = await client_handshake(
-                reader, writer, identity1, identity2.node_id
+                reader, writer, identity1, identity2.node_id,options=AKE_OPTIONS,
             )
 
             packet = session.encrypt(b"SECRET")
@@ -323,7 +341,7 @@ async def test_ake_rejects_corrupted_ciphertext(tmp_path):
 
             await _write_packet(
                 writer,
-                [b"data", packet[1], bytes(corrupted)],
+                [b"data", packet[1], bytes(corrupted)],options=AKE_OPTIONS,
             )
 
             assert await asyncio.wait_for(result, 5) is True

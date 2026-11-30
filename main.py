@@ -5,7 +5,7 @@ from pathlib import Path
 
 from p2p.config import ConfigError, NodeConfig
 from p2p.node.node import Node
-
+from p2p.cli.console import NodeConsole
 from p2p.identity.identity import load_or_create_identity
 from p2p.identity.tls_identity import (
     ensure_tls_certificate,
@@ -26,12 +26,20 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="Path to node configuration file",
     )
+    parser.add_argument(
+        "--interactive",
+        action="store_true",
+        help="Enable interactive node console",
+    )
 
     return parser.parse_args()
 
 
-def configure_logging(config: NodeConfig) -> None:
-    """Настраивает вывод логов в консоль и файл."""
+def configure_logging(
+        config: NodeConfig,
+        *,
+        interactive: bool = False,
+) -> None:
 
     log_path = Path(config.log_file)
 
@@ -57,6 +65,8 @@ def configure_logging(config: NodeConfig) -> None:
     # Логи в терминал.
     console_handler = logging.StreamHandler()
     console_handler.setFormatter(formatter)
+    if interactive:
+        console_handler.setLevel(logging.WARNING)
 
     # Те же логи в файл.
     file_handler = logging.FileHandler(
@@ -150,7 +160,11 @@ def create_node_tls_settings(config: NodeConfig):
 
 
 
-async def run_node(config: NodeConfig) -> None:
+async def run_node(
+        config: NodeConfig,
+        *,
+        interactive: bool = False,
+) -> None:
 
     if config.transport_mode == "tls":
         client_ssl, server_ssl, allowed_ids = (
@@ -168,6 +182,18 @@ async def run_node(config: NodeConfig) -> None:
             "Transport mode: TLS 1.3"
         )
 
+    elif config.transport_mode == "ake":
+        node = Node(config)
+
+        logging.info(
+            "Transport mode: custom AKE over TCP"
+        )
+
+        logging.info(
+            "AKE algorithms: Ed25519, X25519, "
+            "HKDF-SHA256, AES-256-GCM"
+        )
+
     elif config.transport_mode == "tcp":
         node = Node(config)
 
@@ -180,11 +206,13 @@ async def run_node(config: NodeConfig) -> None:
             "Unsupported transport mode"
         )
 
-
     try:
         await node.start()
-        await node.run()
-
+        if interactive:
+            console = NodeConsole(node)
+            await console.run()
+        else:
+            await node.run()
     finally:
         await node.stop()
 
@@ -202,12 +230,17 @@ def main() -> None:
             f"Configuration error: {exc}"
         )
 
-    # Настраиваем логирование ДО запуска Node.
-    configure_logging(config)
+    configure_logging(
+        config,
+        interactive=args.interactive,
+    )
 
     try:
         asyncio.run(
-            run_node(config)
+            run_node(
+                config,
+                interactive=args.interactive,
+            )
         )
 
     except KeyboardInterrupt:

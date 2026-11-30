@@ -1,3 +1,13 @@
+
+"""Запускаемый пример AKE поверх взаимного TLS 1.3.
+
+Сервер:
+  python -m scripts.demo_ake server
+
+Клиент:
+  python -m scripts.demo_ake client
+"""
+
 import argparse
 import asyncio
 from pathlib import Path

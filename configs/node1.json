@@ -2,7 +2,18 @@
   "node_state_dir": "state/node1",
   "listen_host": "127.0.0.1",
   "listen_port": 9101,
-  "bootstrap_peers": [],
+  "bootstrap_peers": [
+  {
+    "host": "127.0.0.1",
+    "port": 9102,
+    "node_id": "5816a3996cdee61d4e1b104ad043deb89ce3bb4463ef1f305cc8467c94003d2a"
+  },
+  {
+    "host": "127.0.0.1",
+    "port": 9103,
+    "node_id": "583eb6f491db5a082b904a1f16c759aded6850df67f78e79e633b6782b2c5010"
+  }
+],
   "node_id_bits": 256,
   "k_bucket_size": 4,
   "alpha": 3,
@@ -13,11 +24,23 @@
   "protocol_version": 1,
   "log_level": "INFO",
   "log_file": "logs/node1.log",
-  "transport_mode": "tls",
+  "ake_max_packet": 65536,
+  "ake_max_message": 60000,
+  "ake_handshake_timeout_ms": 5000,
+  "transport_mode": "ake",
   "tls_peers": [
     {
       "node_id": "5816a3996cdee61d4e1b104ad043deb89ce3bb4463ef1f305cc8467c94003d2a",
       "cert_path": "state/node2/tls/node.crt"
     }
-  ]
+  ],
+  "tunnel_relay_count": 3,
+  "tunnel_max_hops": 8,
+  "tunnel_ttl_seconds": 300,
+  "tunnel_pool_size": 3,
+  "tunnel_build_timeout_ms": 15000,
+  "tunnel_ack_timeout_ms": 5000,
+  "tunnel_health_check_interval_ms": 5000,
+  "tunnel_failure_threshold": 2,
+  "tunnel_rebuild_attempts": 3
 }

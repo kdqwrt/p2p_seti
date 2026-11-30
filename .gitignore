@@ -79,3 +79,14 @@ private-backup/
 *.sqlite3-*
 *.db-shm
 *.db-wal
+
+
+# Additional database files
+*.sqlite
+*.sqlite-*
+*.db
+*.db-journal
+*.sqlite3-journal
+
+# Runtime logs
+logs/

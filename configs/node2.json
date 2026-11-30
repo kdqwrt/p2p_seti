@@ -19,11 +19,23 @@
   "protocol_version": 1,
   "log_level": "INFO",
   "log_file": "logs/node2.log",
-  "transport_mode": "tls",
+  "ake_max_packet": 65536,
+  "ake_max_message": 60000,
+  "ake_handshake_timeout_ms": 5000,
+  "transport_mode": "ake",
   "tls_peers": [
     {
       "node_id": "08f0226d7f22220ea0d4d2441ac83355ba47a688335a6ac933fbc2119d976121",
       "cert_path": "state/node1/tls/node.crt"
     }
-  ]
+  ],
+  "tunnel_relay_count": 3,
+  "tunnel_max_hops": 8,
+  "tunnel_ttl_seconds": 300,
+  "tunnel_pool_size": 3,
+  "tunnel_build_timeout_ms": 15000,
+  "tunnel_ack_timeout_ms": 5000,
+  "tunnel_health_check_interval_ms": 5000,
+  "tunnel_failure_threshold": 2,
+  "tunnel_rebuild_attempts": 3
 }

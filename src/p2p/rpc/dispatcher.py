@@ -41,6 +41,11 @@ from p2p.dht.messages import (
     decode_find_value_request,
     encode_find_value_response,
 )
+from p2p.tunnel.messages import (
+    encode_tunnel_message,
+    decode_tunnel_message,
+)
+
 
 class Dispatcher:
 
@@ -60,6 +65,22 @@ class Dispatcher:
         on_find_alias: Callable[
             [str], Awaitable[list[AliasRecord]]
         ] | None = None,
+         on_tunnel_build: Callable[
+                              ..., Awaitable[tuple[MessageType, dict]]
+                          ] | None = None,
+        on_tunnel_commit: Callable[
+                              ..., Awaitable[tuple[MessageType, dict]]
+                          ] | None = None,
+        on_tunnel_data: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
+
+        on_tunnel_health: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
+        on_tunnel_close: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
     ) -> None:
         self.local_contact = local_contact
         self.on_ping = on_ping
@@ -68,7 +89,11 @@ class Dispatcher:
         self.on_find_value = on_find_value
         self.on_store_alias = on_store_alias
         self.on_find_alias = on_find_alias
-
+        self.on_tunnel_build = on_tunnel_build
+        self.on_tunnel_commit = on_tunnel_commit
+        self.on_tunnel_data = on_tunnel_data
+        self.on_tunnel_health = on_tunnel_health
+        self.on_tunnel_close = on_tunnel_close
 
 
 
@@ -78,6 +103,19 @@ class Dispatcher:
         *,
         peer_node_id: bytes | None = None,
     ) -> Frame:
+
+        if frame.message_type in {
+            MessageType.TUNNEL_BUILD,
+            MessageType.TUNNEL_COMMIT,
+            MessageType.TUNNEL_DATA,
+            MessageType.TUNNEL_HEALTH_CHECK,
+            MessageType.TUNNEL_CLOSE,
+        }:
+            return await self._handle_tunnel_request(
+                frame,
+                peer_node_id=peer_node_id,
+            )
+
         if frame.message_type == MessageType.PING:
             return self._handle_ping(
                 frame,
@@ -93,6 +131,13 @@ class Dispatcher:
             MessageType.ERROR,
             MessageType.STORE_ALIAS_RESPONSE,
             MessageType.FIND_ALIAS_RESPONSE,
+            MessageType.TUNNEL_BUILD_OK,
+            MessageType.TUNNEL_BUILD_FAIL,
+            MessageType.TUNNEL_COMMIT_OK,
+            MessageType.TUNNEL_ACK,
+            MessageType.APP_ACK,
+            MessageType.TUNNEL_HEALTH_ACK,
+            MessageType.TUNNEL_CLOSE_ACK,
         }:
             return self._make_error(
                 frame,
@@ -130,6 +175,132 @@ class Dispatcher:
             frame,
             code="UNSUPPORTED_MESSAGE",
             message="Unsupported message type",
+        )
+
+    async def _handle_tunnel_request(
+            self,
+            frame: Frame,
+            *,
+            peer_node_id: bytes | None = None,
+    ) -> Frame:
+        """Обрабатывает запросы туннельного протокола."""
+
+        if frame.flags != 0:
+            return self._make_error(
+                frame,
+                code="INVALID_DIRECTION",
+                message="Invalid tunnel request flags",
+            )
+
+        if (
+                not isinstance(peer_node_id, bytes)
+                or len(peer_node_id) != 32
+        ):
+            return self._make_error(
+                frame,
+                code="AUTH_REQUIRED",
+                message="Authenticated peer is required",
+            )
+
+        if frame.message_type == MessageType.TUNNEL_BUILD:
+            handler = self.on_tunnel_build
+
+            expected_responses = (
+                MessageType.TUNNEL_BUILD_OK,
+                MessageType.TUNNEL_BUILD_FAIL,
+            )
+
+        elif frame.message_type == MessageType.TUNNEL_COMMIT:
+            handler = self.on_tunnel_commit
+
+            expected_responses = (
+                MessageType.TUNNEL_COMMIT_OK,
+                MessageType.TUNNEL_BUILD_FAIL,
+            )
+
+        elif frame.message_type == MessageType.TUNNEL_DATA:
+            handler = self.on_tunnel_data
+
+            expected_responses = (
+                MessageType.TUNNEL_ACK,
+            )
+        elif frame.message_type == MessageType.TUNNEL_HEALTH_CHECK:
+            handler = self.on_tunnel_health
+
+            expected_responses = (
+                MessageType.TUNNEL_HEALTH_ACK,
+            )
+
+        elif frame.message_type == MessageType.TUNNEL_CLOSE:
+            handler = self.on_tunnel_close
+
+            expected_responses = (
+                MessageType.TUNNEL_CLOSE_ACK,
+            )
+
+        else:
+            return self._make_error(
+                frame,
+                code="UNSUPPORTED_MESSAGE",
+                message="Unsupported tunnel request",
+            )
+
+        if handler is None:
+            return self._make_error(
+                frame,
+                code="NOT_IMPLEMENTED",
+                message="Tunnel handler is not available",
+            )
+
+        payload = decode_tunnel_message(
+            frame.message_type,
+            frame.payload,
+        )
+
+        response_type, response = await handler(
+            payload,
+            peer_node_id=peer_node_id,
+        )
+
+        if response_type not in expected_responses:
+            return self._make_error(
+                frame,
+                code="INVALID_RESPONSE",
+                message="Invalid tunnel handler response",
+            )
+
+        if response.get("tunnel_id") != payload["tunnel_id"]:
+            return self._make_error(
+                frame,
+                code="INVALID_RESPONSE",
+                message="TunnelID mismatch",
+            )
+
+        if frame.message_type == MessageType.TUNNEL_DATA:
+            if response.get("packet_id") != payload["packet_id"]:
+                return self._make_error(
+                    frame,
+                    code="INVALID_RESPONSE",
+                    message="PacketID mismatch",
+                )
+
+        if frame.message_type == MessageType.TUNNEL_HEALTH_CHECK:
+            if response.get("probe_id") != payload["probe_id"]:
+                return self._make_error(
+                    frame,
+                    code="INVALID_RESPONSE",
+                    message="ProbeID mismatch",
+                )
+
+        return Frame(
+            version=frame.version,
+            message_type=response_type,
+            flags=FLAG_RESPONSE,
+            request_id=frame.request_id,
+            payload=encode_tunnel_message(
+                response_type,
+                response,
+            ),
         )
 
 

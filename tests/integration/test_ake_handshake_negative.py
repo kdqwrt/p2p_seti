@@ -24,6 +24,20 @@ from p2p.identity.tls_context import (
 )
 from p2p.identity.tls_peer import verify_tls_peer
 
+from pathlib import Path
+from p2p.config import NodeConfig
+
+
+CONFIG_PATH = (
+    Path(__file__).resolve().parents[2]
+    / "configs"
+    / "node1.json"
+)
+
+AKE_OPTIONS = NodeConfig.from_file(
+    CONFIG_PATH
+).get_ake_options()
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -62,12 +76,22 @@ async def test_ake_rejects_handshake_tampering(tmp_path, attack):
         try:
             verify_tls_peer(writer, identity1.node_id)
 
-            hello = await _read_packet(reader)
+            hello = await _read_packet(reader, AKE_OPTIONS)
 
-            assert len(hello) == 4
+            assert len(hello) == 6
             assert hello[0] == b"hello"
+            assert hello[1] == 2
 
-            _, client_pub, client_eph, client_nonce = hello
+            (
+                _,
+                version,
+                client_pub,
+                client_eph,
+                client_nonce,
+                session_id,
+            ) = hello
+
+            assert len(session_id) == 32
 
             ephemeral = X25519PrivateKey.generate()
             server_eph = _public_x25519(ephemeral)
@@ -80,6 +104,7 @@ async def test_ake_rejects_handshake_tampering(tmp_path, attack):
                 server_eph,
                 client_nonce,
                 server_nonce,
+                session_id,
             )
 
             signature = identity2.sign(
@@ -107,6 +132,7 @@ async def test_ake_rejects_handshake_tampering(tmp_path, attack):
                     server_nonce,
                     signature,
                 ],
+                AKE_OPTIONS,
             )
 
             # Никаких прикладных операций здесь нет:
@@ -151,6 +177,7 @@ async def test_ake_rejects_handshake_tampering(tmp_path, attack):
                     writer,
                     identity1,
                     identity2.node_id,
+                    options=AKE_OPTIONS,
                 )
 
             assert application_calls == []

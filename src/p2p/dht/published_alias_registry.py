@@ -127,7 +127,10 @@ class PublishedAliasRegistry:
             path = self._pending_path(key)
 
             if path.exists():
-                existing = AliasRecord.from_bytes(path.read_bytes())
+                existing = AliasRecord.from_bytes(
+                    path.read_bytes(),
+                    allow_expired=True,
+                )
                 self._validate_saved(existing)
 
                 if existing.node_id != record.node_id:
@@ -155,7 +158,10 @@ class PublishedAliasRegistry:
             if not path.exists():
                 return None
 
-            record = AliasRecord.from_bytes(path.read_bytes())
+            record = AliasRecord.from_bytes(
+                path.read_bytes(),
+                allow_expired=True,
+            )
             self._validate_saved(record)
 
             if alias_record_key(record.alias) != key:
@@ -205,7 +211,8 @@ class PublishedAliasRegistry:
             for path in self.directory.glob("*.bin"):
                 try:
                     record = AliasRecord.from_bytes(
-                        path.read_bytes()
+                        path.read_bytes(),
+                        allow_expired=True,
                     )
                     self._validate_saved(record)
 

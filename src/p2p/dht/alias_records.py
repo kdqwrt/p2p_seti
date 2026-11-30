@@ -124,7 +124,12 @@ class AliasRecord:
         return record
 
     @classmethod
-    def from_bytes(cls, data: bytes) -> "AliasRecord":
+    def from_bytes(
+            cls,
+            data: bytes,
+            *,
+            allow_expired: bool = False,
+    ) -> "AliasRecord":
         if (
             type(data) is not bytes
             or not 0 < len(data) <= ALIAS_MAX_SIZE
@@ -153,7 +158,22 @@ class AliasRecord:
                 "Non-canonical AliasRecord encoding"
             )
 
-        validate_alias_record(record)
+        if allow_expired:
+
+            check_time = min(
+                int(time.time()),
+                record.expires_at - 1,
+            )
+
+            validate_alias_record(
+                record,
+                now=check_time,
+            )
+
+        else:
+
+            validate_alias_record(record)
+
         return record
 
 

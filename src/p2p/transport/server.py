@@ -7,6 +7,14 @@ import ssl
 from pathlib import Path
 from collections.abc import Callable, Awaitable
 
+from p2p.crypto.ake import (
+    AKEError,
+    AKEOptions,
+    AKESession,
+    server_handshake,
+)
+from p2p.identity.identity import NodeIdentity
+
 from p2p.dht.alias_records import AliasRecord
 from p2p.dht.records import NodeRecord
 from p2p.identity.tls_peer import (
@@ -28,6 +36,10 @@ from p2p.transport.stream_decoder import StreamDecoder
 from p2p.transport.replay_guard import (
     ReplayGuard,
     ReplayStoreError,
+)
+from p2p.transport.connection import (
+    _send_transport_data,
+    _read_transport_data,
 )
 
 
@@ -59,6 +71,23 @@ class TCPServer:
         ssl_context: ssl.SSLContext | None = None,
         allowed_node_ids: set[bytes] | None = None,
         replay_db_path: str | Path | None = None,
+        ake_identity: NodeIdentity | None = None,
+        ake_options: AKEOptions | None = None,
+        on_tunnel_build: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
+        on_tunnel_commit: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
+        on_tunnel_data: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
+        on_tunnel_health: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
+        on_tunnel_close: Callable[
+                            ..., Awaitable[tuple[MessageType, dict]]
+                        ] | None = None,
     ) -> None:
         self.host = host
         self.port = port
@@ -77,22 +106,42 @@ class TCPServer:
             on_find_value=on_find_value,
             on_store_alias=on_store_alias,
             on_find_alias=on_find_alias,
+            on_tunnel_build=on_tunnel_build,
+            on_tunnel_commit=on_tunnel_commit,
+            on_tunnel_data=on_tunnel_data,
+            on_tunnel_health=on_tunnel_health,
+            on_tunnel_close=on_tunnel_close,
         )
 
         self.ssl_context = ssl_context
+        self.ake_identity = ake_identity
+        self.ake_options = ake_options
 
-        # В защищённом режиме нельзя работать без
-        # постоянного хранилища истории запросов.
-        if ssl_context is not None and replay_db_path is None:
+        # Параметры AKE должны передаваться совместно.
+        if (ake_identity is None) != (ake_options is None):
             raise ValueError(
-                "TLS requires persistent replay_db_path"
+                "AKE identity and options must be provided together"
             )
 
-        self.replay_guard = (
-            ReplayGuard(replay_db_path)
-            if ssl_context is not None
-            else None
+        # TLS и AKE являются независимыми режимами.
+        if ssl_context is not None and ake_identity is not None:
+            raise ValueError(
+                "TLS and AKE modes are mutually exclusive"
+            )
+
+        secure_mode = (
+            ssl_context is not None
+            or ake_identity is not None
         )
+
+        # Защищённые режимы требуют постоянного
+        # хранилища истории запросов.
+        if secure_mode and replay_db_path is None:
+            mode = "TLS" if ssl_context is not None else "AKE"
+
+            raise ValueError(
+                f"{mode} requires persistent replay_db_path"
+            )
 
         self.allowed_node_ids = (
             frozenset(allowed_node_ids)
@@ -120,6 +169,12 @@ class TCPServer:
                 raise ValueError(
                     "TLS server requires TLS 1.3 only"
                 )
+
+        self.replay_guard = (
+            ReplayGuard(replay_db_path)
+            if secure_mode
+            else None
+        )
 
     async def start(self) -> None:
         self._server = await asyncio.start_server(
@@ -168,56 +223,96 @@ class TCPServer:
 
         connection_id = secrets.token_hex(8)
 
-        # Уникальный идентификатор данной TLS-сессии.
-        # Используется для журнала и регистрации запроса.
         session_id = secrets.token_bytes(16)
 
         peer_node_id: bytes | None = None
-
-        if self.ssl_context is not None:
-            try:
-                peer_node_id = verify_allowed_tls_peer(
-                    writer,
-                    self.allowed_node_ids,
-                )
-
-            except TLSPeerError as exc:
-                logger.warning(
-                    "event=tls_peer_rejected peer=%s error=%s",
-                    peer,
-                    exc,
-                )
-
-                writer.close()
-                await writer.wait_closed()
-                return
-
-            logger.info(
-                "event=tls_peer_authenticated "
-                "peer=%s node_id=%s session_id=%s",
-                peer,
-                peer_node_id.hex(),
-                session_id.hex(),
-            )
-
-        logger.info(
-            "local_node=%s direction=IN "
-            "connection_id=%s rpc_id=- "
-            "event=connection_opened peer=%s",
-            self.local_node_label,
-            connection_id,
-            peer,
-        )
-
-        decoder = StreamDecoder(
-            expected_version=self.protocol_version,
-            max_payload=self.max_frame_payload,
-        )
+        session: AKESession | None = None
 
         close_reason = "normal"
         frame_deadline: float | None = None
 
         try:
+            # TLS-аутентификация.
+            if self.ssl_context is not None:
+                try:
+                    peer_node_id = verify_allowed_tls_peer(
+                        writer,
+                        self.allowed_node_ids,
+                    )
+
+                except TLSPeerError as exc:
+                    close_reason = "tls_peer_rejected"
+
+                    logger.warning(
+                        "event=tls_peer_rejected peer=%s error=%s",
+                        peer,
+                        exc,
+                    )
+
+                    return
+
+                logger.info(
+                    "event=tls_peer_authenticated "
+                    "peer=%s node_id=%s session_id=%s",
+                    peer,
+                    peer_node_id.hex(),
+                    session_id.hex(),
+                )
+
+            # Собственное AKE-рукопожатие поверх TCP.
+            elif self.ake_identity is not None:
+                session = await server_handshake(
+                    reader,
+                    writer,
+                    self.ake_identity,
+                    expected_peer_node_id=None,
+                    options=self.ake_options,
+                )
+
+                peer_node_id = session.peer_node_id
+                session_id = session.session_id
+
+                if peer_node_id is None:
+                    raise AKEError(
+                        "Missing authenticated peer NodeID"
+                    )
+
+                # Если список разрешённых узлов задан,
+                # проверяем принадлежность к нему.
+                if (
+                    self.allowed_node_ids is not None
+                    and peer_node_id not in self.allowed_node_ids
+                ):
+                    raise AKEError(
+                        "AKE peer NodeID is not authorized"
+                    )
+
+                logger.info(
+                    "local_node=%s direction=IN "
+                    "connection_id=%s "
+                    "event=ake_peer_authenticated "
+                    "peer=%s node_id=%s session_id=%s",
+                    self.local_node_label,
+                    connection_id,
+                    peer,
+                    peer_node_id.hex(),
+                    session_id.hex(),
+                )
+
+            logger.info(
+                "local_node=%s direction=IN "
+                "connection_id=%s rpc_id=- "
+                "event=connection_opened peer=%s",
+                self.local_node_label,
+                connection_id,
+                peer,
+            )
+
+            decoder = StreamDecoder(
+                expected_version=self.protocol_version,
+                max_payload=self.max_frame_payload,
+            )
+
             while True:
                 try:
                     loop = asyncio.get_running_loop()
@@ -231,7 +326,11 @@ class TCPServer:
                             raise TimeoutError
 
                     data = await asyncio.wait_for(
-                        reader.read(4096),
+                        _read_transport_data(
+                            reader,
+                            session,
+                            timeout=timeout,
+                        ),
                         timeout=timeout,
                     )
 
@@ -246,6 +345,7 @@ class TCPServer:
                         connection_id,
                         peer,
                     )
+
                     break
 
                 if not data:
@@ -262,6 +362,7 @@ class TCPServer:
                             peer,
                             decoder.buffered_bytes,
                         )
+
                     else:
                         close_reason = "peer_disconnected"
 
@@ -273,6 +374,7 @@ class TCPServer:
                             connection_id,
                             peer,
                         )
+
                     break
 
                 try:
@@ -290,6 +392,7 @@ class TCPServer:
                         peer,
                         exc,
                     )
+
                     break
 
                 if decoder.buffered_bytes > 0:
@@ -309,6 +412,7 @@ class TCPServer:
                             connection_id,
                             peer_node_id=peer_node_id,
                             session_id=session_id,
+                            session=session,
                         )
 
                     except PayloadError as exc:
@@ -331,10 +435,42 @@ class TCPServer:
                             code="INVALID_PAYLOAD",
                             message="Payload validation failed",
                             connection_id=connection_id,
+                            session=session,
                         )
+
                         return
 
+        except AKEError as exc:
+            close_reason = "ake_error"
+
+            logger.warning(
+                "local_node=%s direction=IN "
+                "connection_id=%s event=ake_error "
+                "peer=%s error=%s",
+                self.local_node_label,
+                connection_id,
+                peer,
+                exc,
+            )
+
+        except (ConnectionError, OSError) as exc:
+            close_reason = "connection_error"
+
+            logger.warning(
+                "local_node=%s direction=IN "
+                "connection_id=%s event=connection_error "
+                "peer=%s error=%s",
+                self.local_node_label,
+                connection_id,
+                peer,
+                exc,
+            )
+
         finally:
+            # Закрываем криптографическую сессию.
+            if session is not None:
+                session.close()
+
             writer.close()
 
             try:
@@ -360,6 +496,7 @@ class TCPServer:
         *,
         peer_node_id: bytes | None = None,
         session_id: bytes | None = None,
+        session: AKESession | None = None,
     ) -> None:
         rpc_id = frame.request_id.hex()
 
@@ -374,12 +511,34 @@ class TCPServer:
             len(frame.payload),
         )
 
-        # Replay-защита выполняется только для
-        # аутентифицированных TLS-соединений.
+        if frame.message_type in {
+            MessageType.TUNNEL_BUILD,
+            MessageType.TUNNEL_COMMIT,
+            MessageType.TUNNEL_DATA,
+            MessageType.TUNNEL_CLOSE,
+            MessageType.TUNNEL_HEALTH_CHECK,
+        }:
+            if (
+                session is None
+                or peer_node_id is None
+                or session.peer_node_id != peer_node_id
+            ):
+                await self._send_error(
+                    writer,
+                    frame,
+                    "AKE_REQUIRED",
+                    "Tunnel requests require authenticated AKE",
+                    connection_id,
+                    session=session,
+                )
+
+                return
+
+        # Replay-защита применяется для TLS и AKE.
         if self.replay_guard is not None:
             if peer_node_id is None or session_id is None:
                 raise RuntimeError(
-                    "Missing authenticated TLS session"
+                    "Missing authenticated secure session"
                 )
 
             try:
@@ -402,7 +561,9 @@ class TCPServer:
                     "REPLAY_STORE_ERROR",
                     "Request cannot be safely processed",
                     connection_id,
+                    session=session,
                 )
+
                 return
 
             if not first_seen:
@@ -420,11 +581,13 @@ class TCPServer:
                     "REPLAY_DETECTED",
                     "Duplicate message_id",
                     connection_id,
+                    session=session,
                 )
+
                 return
 
-        # Прикладное действие выполняется только после
-        # успешной регистрации уникального сообщения.
+        # Прикладное действие выполняется только
+        # после проверки уникальности запроса.
         response = await self._dispatcher.dispatch(
             frame,
             peer_node_id=peer_node_id,
@@ -439,8 +602,12 @@ class TCPServer:
             max_payload=self.max_frame_payload,
         )
 
-        writer.write(data)
-        await writer.drain()
+        # В режиме AKE ответ шифруется.
+        await _send_transport_data(
+            writer,
+            data,
+            session,
+        )
 
         logger.info(
             "local_node=%s direction=OUT "
@@ -460,6 +627,7 @@ class TCPServer:
         code: str,
         message: str,
         connection_id: str,
+        session: AKESession | None = None,
     ) -> None:
         error_frame = Frame(
             version=request_frame.version,
@@ -478,8 +646,12 @@ class TCPServer:
             max_payload=self.max_frame_payload,
         )
 
-        writer.write(data)
-        await writer.drain()
+        # Сообщения об ошибках также шифруются.
+        await _send_transport_data(
+            writer,
+            data,
+            session,
+        )
 
         logger.info(
             "local_node=%s direction=OUT "

@@ -53,4 +53,28 @@ class MessageType(IntEnum):
     FIND_ALIAS_REQUEST = 0x0B
     FIND_ALIAS_RESPONSE = 0x0C
 
+
+    # Построение и управление туннелями.
+    TUNNEL_BUILD = 0x0D
+    TUNNEL_BUILD_OK = 0x0E
+    TUNNEL_BUILD_FAIL = 0x0F
+
+    # Передача через построенный туннель.
+    TUNNEL_DATA = 0x10
+    TUNNEL_ACK = 0x11
+    TUNNEL_CLOSE = 0x12
+
+    # Сквозные прикладные сообщения.
+    APP_MESSAGE = 0x13
+    APP_ACK = 0x14
+
+    TUNNEL_COMMIT = 0x15
+    TUNNEL_COMMIT_OK = 0x16
+
+    # Контроль работоспособности туннелей.
+    TUNNEL_HEALTH_CHECK = 0x17
+    TUNNEL_HEALTH_ACK = 0x18
+
+    TUNNEL_CLOSE_ACK = 0x19
+
     ERROR = 0x7F

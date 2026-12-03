@@ -190,9 +190,11 @@ class DHTStorage:
             return loaded
 
     async def put(
-        self,
-        record: NodeRecord,
-        now: int | None = None,
+            self,
+            record: NodeRecord,
+            now: int | None = None,
+            *,
+            cache_result: bool = True,
     ) -> bytes:
         """Проверяет и сохраняет подписанную запись."""
 
@@ -248,8 +250,10 @@ class DHTStorage:
                     digest,
                 )
 
-            self._write_record(key, record)
-            self._records[key] = record
+            if cache_result or existing is not None:
+                self._write_record(key, record)
+
+                self._records[key] = record
 
         return key
 

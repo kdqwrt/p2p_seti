@@ -175,6 +175,8 @@ from p2p.tunnel.recovery import (
     TunnelRecoveryError,
     TunnelRecoveryResult,
 )
+from collections.abc import Awaitable, Callable
+
 
 logger = logging.getLogger(__name__)
 
@@ -1503,17 +1505,19 @@ class Node:
 
 
 
+
     async def lookup_value(
         self,
         key: bytes,
+        *,
+        cache_result: bool = True,
     ) -> NodeRecord | None:
-        """Итеративно ищет наиболее свежую валидную NodeRecord."""
 
         if not isinstance(key, bytes) or len(key) != 32:
-            raise ValueError("DHT key must be exactly 32 bytes")
+            raise ValueError(
+                "DHT key must be exactly 32 bytes"
+            )
 
-        # Локальная запись — начальный кандидат,
-        # но не причина прекращать поиск.
         best_record = await self.dht_storage.get(key)
 
         known: dict[bytes, Contact] = {
@@ -1522,16 +1526,20 @@ class Node:
                 key,
                 limit=self.config.k_bucket_size,
             )
-            if contact.node_id != self.identity.node_id
+
+            if contact.node_id
+            != self.identity.node_id
         }
-
         queried: set[bytes] = set()
-
         def distance(contact: Contact) -> int:
             return int.from_bytes(
                 bytes(
                     a ^ b
-                    for a, b in zip(contact.node_id, key)
+
+                    for a, b in zip(
+                        contact.node_id,
+                        key,
+                    )
                 ),
                 "big",
             )
@@ -1545,10 +1553,16 @@ class Node:
                 )
             except asyncio.CancelledError:
                 raise
-            except (OSError, RpcError, PayloadError):
+
+            except (
+                OSError,
+                RpcError,
+                PayloadError,
+            ):
                 return None, []
 
         while True:
+
             candidates = sorted(
                 known.values(),
                 key=distance,
@@ -1566,6 +1580,7 @@ class Node:
             batch = pending[:self.config.alpha]
 
             for contact in batch:
+
                 queried.add(contact.node_id)
 
             results = await asyncio.gather(
@@ -1575,19 +1590,25 @@ class Node:
             for record, contacts in results:
                 if record is not None:
                     try:
-                        # Проверяем структуру, подпись,
-                        # владельца и срок действия.
                         validate_node_record(record)
 
-                        if node_record_key(record.node_id) != key:
+                        if node_record_key(
+                            record.node_id
+                        ) != key:
+
                             continue
 
-                        # DHTStorage.put проверяет запись
-                        # относительно постоянного журнала:
-                        # - запрещает уменьшение версии;
-                        # - запрещает конфликт содержимого
-                        #   при одинаковом sequence_number.
-                        await self.dht_storage.put(record)
+                        if cache_result:
+
+                            await self.dht_storage.put(
+                                record
+                            )
+
+                        else:
+                            await self.dht_storage.put(
+                                record,
+                                cache_result=False,
+                            )
 
                     except (
                         RecordError,
@@ -1595,20 +1616,24 @@ class Node:
                         RecordConflictError,
                     ):
                         continue
-
-                    # Возвращать запись будем только после
-                    # успешной проверки и учёта версии.
                     if (
                         best_record is None
+
                         or record.sequence_number
                         > best_record.sequence_number
                     ):
+
                         best_record = record
 
                 for contact in contacts:
+
                     validate_contact(contact)
 
-                    if contact.node_id == self.identity.node_id:
+                    if (
+                        contact.node_id
+                        == self.identity.node_id
+                    ):
+
                         continue
 
                     known.setdefault(
@@ -1616,9 +1641,49 @@ class Node:
                         contact,
                     )
 
-        # Проверяем окончательное состояние хранилища.
-        # Оно содержит наиболее свежую принятую версию.
-        return await self.dht_storage.get(key)
+        # Обычный режим остаётся неизменным.
+
+        if cache_result:
+
+            return await self.dht_storage.get(key)
+
+        # Диагностический режим: учитываем запись,
+        # которая могла поступить через STORE
+        # во время выполнения поиска.
+
+        current_record = (
+            await self.dht_storage.get(key)
+        )
+
+        if current_record is not None:
+            if (
+                best_record is None
+                or current_record.sequence_number
+                > best_record.sequence_number
+            ):
+                best_record = current_record
+
+        if best_record is None:
+            return None
+
+        # Повторно проверяем актуальность результата
+        # перед возвратом вызывающему коду.
+
+        try:
+            await self.dht_storage.put(
+                best_record,
+                cache_result=False,
+            )
+
+        except (
+            RecordError,
+            RecordRollbackError,
+            RecordConflictError,
+        ):
+
+            return None
+        return best_record
+
 
 
     async def refresh_routing_table(self) -> None:
@@ -1652,14 +1717,16 @@ class Node:
                 result.iterations,
             )
 
-
-
     async def lookup_node(
-        self,
-        target_node_id: bytes,
-        *,
-        collect_trace: bool = False,
-        candidate_limit: int | None = None,
+            self,
+            target_node_id: bytes,
+            *,
+            collect_trace: bool = False,
+            candidate_limit: int | None = None,
+            before_query: Callable[
+                              [Contact, bytes],
+                              Awaitable[None],
+                          ] | None = None,
     ) -> LookupResult:
         if candidate_limit is None:
             candidate_limit = self.config.k_bucket_size
@@ -1674,9 +1741,16 @@ class Node:
         verification_tasks: dict[bytes, asyncio.Task[bool]] = {}
 
         async def find_node_callback(
-            contact: Contact,
-            target: bytes,
+                contact: Contact,
+                target: bytes,
         ) -> list[Contact]:
+
+            if before_query is not None:
+                await before_query(
+                    contact,
+                    target,
+                )
+
             return await self.find_node(
                 contact=contact,
                 target_node_id=target,

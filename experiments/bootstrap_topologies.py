@@ -17,22 +17,53 @@ RESULTS_DIR = (
 )
 
 
+
 def build_topology(name: str, count: int = 5) -> dict:
     if count < 3:
         raise ValueError("At least 3 nodes are required")
 
-    if name not in ("star", "ring"):
+    if name not in (
+        "star",
+        "ring",
+        "tree",
+        "multi-seed",
+    ):
         raise ValueError("Unknown topology")
 
     nodes = []
 
     for index in range(count):
+
         if index == 0:
             bootstrap = []
+
         elif name == "star":
             bootstrap = [0]
-        else:
+
+        elif name == "ring":
             bootstrap = [index - 1]
+
+        elif name == "tree":
+            bootstrap = [(index - 1) // 2]
+
+        else:
+            # Первые три узла образуют
+            # группу начальных участников.
+
+            if index == 1:
+                bootstrap = [0]
+
+            elif index == 2:
+                bootstrap = [0, 1]
+
+            else:
+                first_seed = (index - 3) % 3
+                second_seed = (first_seed + 1) % 3
+
+                bootstrap = [
+                    first_seed,
+                    second_seed,
+                ]
 
         nodes.append({
             "node": index,
@@ -44,8 +75,17 @@ def build_topology(name: str, count: int = 5) -> dict:
         "topology": name,
         "node_count": count,
         "nodes": nodes,
+
+        "seed_indices": (
+            [0, 1, 2]
+            if name == "multi-seed"
+            else [0]
+        ),
+
         "closing_edge": (
-            [count - 1, 0] if name == "ring" else None
+            [count - 1, 0]
+            if name == "ring"
+            else None
         ),
     }
 

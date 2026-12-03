@@ -15,8 +15,24 @@ from p2p.dht.alias_records import (
     UINT64_MAX,
 )
 from datetime import datetime
+import json
+import re
+from pathlib import Path
+from dataclasses import asdict
+import hashlib
+import secrets
 
-from p2p.tunnel.app_storage import MessageDirection
+from p2p.tunnel.app_storage import (
+    MessageDirection,
+)
+from p2p.dht.records import (
+    create_node_record,
+    validate_node_record,
+    node_record_key,
+    MAX_TTL_SECONDS,
+)
+
+
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +62,17 @@ class NodeConsole:
             "route": self._route,
             "health": self._health,
             "peers": self._peers,
+            "lookup": self._lookup,
+            "buckets": self._buckets,
+            "publishrecord": self._publish_record,
+            "localrecord": self._local_record,
+            "findvalue": self._find_value,
+            "lookupfault": self._lookup_fault,
+            "poolcreate": self._diagnostic_pool_create,
+            "poolinfo": self._diagnostic_pool_info,
+            "sendtest": self._diagnostic_send_test,
+            "messagecheck": self._diagnostic_message_check,
+            "findvaluenocache": self._find_value_no_cache,
         }
 
         self.node.set_app_delivery_handler(
@@ -215,6 +242,38 @@ class NodeConsole:
 
         print("  peers")
         print("      Show known routing contacts")
+
+        print("  lookup <NodeID> [RequestID]")
+        print("      Perform DHT lookup with JSON trace")
+
+        print("  buckets [RequestID]")
+        print("      Export all routing buckets as JSON")
+
+        print("  publishrecord [RequestID]")
+        print("      Publish signed local NodeRecord")
+
+        print("  localrecord <Key> [RequestID]")
+        print("      Check local DHT storage")
+
+        print("  findvalue <Key> [RequestID]")
+        print("      Perform iterative DHT value lookup")
+
+        print(
+            "  lookupfault <TargetNodeID> "
+            "<VictimNodeID> <RequestID>"
+        )
+
+        print(
+            "      Perform synchronized lookup "
+            "failure experiment"
+        )
+
+        print("  poolcreate <NodeID> [RequestID]")
+        print("  poolinfo <NodeID> [RequestID]")
+        print("  sendtest <TunnelID> <MessageID> [RequestID]")
+        print("  messagecheck <SenderID> <MessageID> [RequestID]")
+
+        print("  findvaluenocache <Key> [RequestID]")
 
         print("  exit / quit")
         print("      Stop the node")
@@ -1491,3 +1550,1835 @@ class NodeConsole:
         print(
             f"Total known peers: {count}"
         )
+
+
+    @staticmethod
+    def _diagnostic_request_id(
+            args: list[str],
+    ) -> str:
+
+        if not args:
+            return "manual"
+
+        if len(args) != 1:
+            raise ValueError(
+                "Invalid diagnostic request arguments"
+            )
+
+        request_id = args[0]
+
+        if not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,64}",
+            request_id,
+        ):
+            raise ValueError(
+                "Invalid diagnostic RequestID"
+            )
+
+        return request_id
+
+    @staticmethod
+    def _print_diagnostic(
+            command: str,
+            request_id: str,
+            data: dict,
+    ) -> None:
+        """Выводит машиночитаемый результат."""
+
+        result = {
+            "schema_version": 1,
+            "command": command,
+            "request_id": request_id,
+            **data,
+        }
+
+        print(
+            "\nDIAGNOSTIC_JSON "
+            + json.dumps(
+                result,
+                ensure_ascii=True,
+                separators=(",", ":"),
+                allow_nan=False,
+            ),
+            flush=True,
+        )
+
+    @staticmethod
+    def _contact_to_json(contact) -> dict:
+
+        return {
+            "node_id": contact.node_id.hex(),
+            "host": contact.host,
+            "port": contact.port,
+            "identity_algorithm": (
+                contact.identity_algorithm
+            ),
+        }
+
+    def _routing_snapshot(self) -> dict:
+        """Формирует снимок локальной routing table."""
+
+        table = self.node.routing_table
+
+        buckets = []
+        contact_ids = []
+
+        for index, bucket in enumerate(
+                table.buckets
+        ):
+
+            contacts = [
+                self._contact_to_json(contact)
+                for contact in bucket.contacts
+            ]
+
+            contact_ids.extend(
+                contact["node_id"]
+                for contact in contacts
+            )
+
+            buckets.append({
+                "index": index,
+                "capacity": bucket.capacity,
+                "size": len(contacts),
+                "contacts": contacts,
+            })
+
+        unique_ids = set(contact_ids)
+
+        return {
+            "node_id": (
+                self.node.identity.node_id.hex()
+            ),
+
+            "timestamp_ns": time.time_ns(),
+
+            "monotonic_ns": time.monotonic_ns(),
+
+            "transport_mode": (
+                self.node.config.transport_mode
+            ),
+
+            "k": table.k_bucket_size,
+
+            "alpha": self.node.config.alpha,
+
+            "bucket_count": len(buckets),
+
+            "nonempty_buckets": sum(
+                1
+                for bucket in buckets
+                if bucket["size"] > 0
+            ),
+
+            "total_contacts": len(contact_ids),
+
+            "unique_contacts": len(unique_ids),
+
+            "duplicate_contacts": (
+                len(contact_ids) - len(unique_ids)
+            ),
+
+            "contains_local_node": (
+                self.node.identity.node_id.hex()
+                in unique_ids
+            ),
+
+            "contact_ids": sorted(unique_ids),
+
+            "buckets": buckets,
+        }
+
+    async def _buckets(
+            self,
+            args: list[str],
+    ) -> None:
+        """Экспортирует все k-bucket узла."""
+
+        request_id = (
+            self._diagnostic_request_id(args)
+        )
+
+        snapshot = self._routing_snapshot()
+
+        self._print_diagnostic(
+            command="buckets",
+            request_id=request_id,
+            data={
+                "ok": True,
+                **snapshot,
+            },
+        )
+
+    async def _lookup(
+            self,
+            args: list[str],
+    ) -> None:
+        """Выполняет реальный DHT lookup."""
+
+        self._require_ake()
+
+        if not 1 <= len(args) <= 2:
+
+            raise ValueError(
+                "Usage: lookup "
+                "<NodeID> [RequestID]"
+            )
+
+        target_node_id = self._parse_node_id(
+            args[0]
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[1:]
+            )
+        )
+
+        local_node_id = (
+            self.node.identity.node_id
+        )
+
+        table = self.node.routing_table
+
+        # Состояние фиксируется непосредственно
+        # перед началом реального поиска.
+
+        before = self._routing_snapshot()
+
+        target_known_before = (
+            table.get_contact(
+                target_node_id
+            ) is not None
+        )
+
+        initial_contacts = table.closest(
+            target_node_id,
+            limit=self.node.config.k_bucket_size,
+        )
+
+        initial_contact_ids = [
+            contact.node_id.hex()
+            for contact in initial_contacts
+        ]
+
+        started_ns = time.monotonic_ns()
+
+        try:
+
+            result = await self.node.lookup_node(
+                target_node_id,
+                collect_trace=True,
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+
+            self._print_diagnostic(
+                command="lookup",
+                request_id=request_id,
+                data={
+                    "ok": False,
+
+                    "initiator_node_id": (
+                        local_node_id.hex()
+                    ),
+
+                    "target_node_id": (
+                        target_node_id.hex()
+                    ),
+
+                    "target_known_before": (
+                        target_known_before
+                    ),
+
+                    "initial_contact_ids": (
+                        initial_contact_ids
+                    ),
+
+                    "routing_size_before": (
+                        before["total_contacts"]
+                    ),
+
+                    "found": False,
+
+                    "error_type": (
+                        type(exc).__name__
+                    ),
+
+                    "error": str(exc),
+
+                    "started_monotonic_ns": (
+                        started_ns
+                    ),
+
+                    "finished_monotonic_ns": (
+                        time.monotonic_ns()
+                    ),
+                },
+            )
+
+            return
+
+        finished_ns = time.monotonic_ns()
+
+        trace = [
+            asdict(event)
+            for event in (result.trace or [])
+        ]
+
+        target_hex = target_node_id.hex()
+        local_hex = local_node_id.hex()
+
+        # Промежуточный узел — участник,
+        # который не является инициатором
+        # или искомым узлом и успешно
+        # обработал FIND_NODE.
+
+        intermediate_nodes = sorted({
+            event["peer_node_id"]
+
+            for event in trace
+
+            if (
+                event["status"] == "success"
+
+                and event["peer_node_id"]
+                not in (
+                    local_hex,
+                    target_hex,
+                )
+            )
+        })
+
+        # Отдельно фиксируем узлы,
+        # которые вернули искомый контакт.
+
+        target_discovered_via = sorted({
+            event["peer_node_id"]
+
+            for event in trace
+
+            if (
+                event["status"] == "success"
+
+                and event["peer_node_id"]
+                not in (
+                    local_hex,
+                    target_hex,
+                )
+
+                and target_hex
+                in event["returned_contacts"]
+            )
+        })
+
+        after = self._routing_snapshot()
+
+        multihop_confirmed = (
+            result.found
+
+            and not target_known_before
+
+            and bool(intermediate_nodes)
+
+            and bool(target_discovered_via)
+        )
+
+        self._print_diagnostic(
+            command="lookup",
+            request_id=request_id,
+
+            data={
+                "ok": True,
+
+                "initiator_node_id": local_hex,
+
+                "target_node_id": target_hex,
+
+                "target_known_before": (
+                    target_known_before
+                ),
+
+                "target_known_after": (
+                    table.get_contact(
+                        target_node_id
+                    ) is not None
+                ),
+
+                "routing_size_before": (
+                    before["total_contacts"]
+                ),
+
+                "routing_size_after": (
+                    after["total_contacts"]
+                ),
+
+                "initial_contact_ids": (
+                    initial_contact_ids
+                ),
+
+                "found": result.found,
+
+                "rpc_count": result.rpc_count,
+
+                "iterations": result.iterations,
+
+                "timeouts": result.timeouts,
+
+                "duration_ms": (
+                    result.duration_ms
+                ),
+
+                "verification_count": (
+                    result.verification_count
+                ),
+
+                "verification_failures": (
+                    result.verification_failures
+                ),
+
+                "verification_duration_ms": (
+                    result.verification_duration_ms
+                ),
+
+                "failed_contacts": list(
+                    result.failed_contacts or []
+                ),
+
+                "closest_contacts": [
+                    self._contact_to_json(contact)
+
+                    for contact
+                    in result.closest_contacts
+                ],
+
+                "intermediate_nodes": (
+                    intermediate_nodes
+                ),
+
+                "intermediate_count": (
+                    len(intermediate_nodes)
+                ),
+
+                "target_discovered_via": (
+                    target_discovered_via
+                ),
+
+                "multihop_confirmed": (
+                    multihop_confirmed
+                ),
+
+                "started_monotonic_ns": (
+                    started_ns
+                ),
+
+                "finished_monotonic_ns": (
+                    finished_ns
+                ),
+
+                "trace": trace,
+            },
+        )
+
+
+
+    async def _publish_record(
+        self,
+        args: list[str],
+    ) -> None:
+        """Публикует подписанную запись узла."""
+
+        self._require_ake()
+
+        request_id = (
+            self._diagnostic_request_id(args)
+        )
+
+        started_ns = time.monotonic_ns()
+
+        try:
+
+            config = self.node.config
+
+            address = (
+                f"{config.listen_host}:"
+                f"{config.listen_port}"
+            )
+
+            record = create_node_record(
+                identity=self.node.identity,
+
+                addresses=[address],
+
+                sequence_number=time.time_ns(),
+
+                ttl_seconds=MAX_TTL_SECONDS,
+            )
+
+            validate_node_record(record)
+
+            result = await self.node.publish_record(
+                record
+            )
+
+            data = {
+                "ok": True,
+
+                "node_id": record.node_id.hex(),
+
+                "key": result.key.hex(),
+
+                "addresses": list(
+                    record.addresses
+                ),
+
+                "sequence_number": (
+                    record.sequence_number
+                ),
+
+                "issued_at": record.issued_at,
+
+                "expires_at": record.expires_at,
+
+                "ttl_seconds": (
+                    record.expires_at
+                    - record.issued_at
+                ),
+
+                "signature_valid": True,
+
+                "attempted": result.attempted,
+
+                "confirmed": result.confirmed,
+
+                "required": result.required,
+
+                "successful": result.successful,
+
+                "fully_replicated": (
+                    result.fully_replicated
+                ),
+
+                "confirmed_nodes": [
+                    node_id.hex()
+
+                    for node_id
+                    in result.confirmed_nodes
+                ],
+
+                "failed_nodes": [
+                    node_id.hex()
+
+                    for node_id
+                    in result.failed_nodes
+                ],
+            }
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+
+            data = {
+                "ok": False,
+
+                "node_id": (
+                    self.node.identity.node_id.hex()
+                ),
+
+                "error_type": type(exc).__name__,
+
+                "error": str(exc),
+            }
+
+        data["duration_ms"] = (
+            time.monotonic_ns() - started_ns
+        ) / 1_000_000
+
+        self._print_diagnostic(
+            command="publishrecord",
+
+            request_id=request_id,
+
+            data=data,
+        )
+
+
+    async def _local_record(
+        self,
+        args: list[str],
+    ) -> None:
+        """Проверяет наличие записи без сетевого поиска."""
+
+        self._require_ake()
+
+        if not 1 <= len(args) <= 2:
+
+            raise ValueError(
+                "Usage: localrecord "
+                "<Key> [RequestID]"
+            )
+
+        key = self._parse_hex_id(
+            args[0],
+
+            32,
+
+            "DHT key",
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[1:]
+            )
+        )
+
+        try:
+
+            record = await self.node.dht_storage.get(
+                key
+            )
+
+            if record is not None:
+
+                validate_node_record(record)
+
+                if node_record_key(
+                    record.node_id
+                ) != key:
+
+                    raise ValueError(
+                        "Local record key mismatch"
+                    )
+
+            data = {
+                "ok": True,
+
+                "node_id": (
+                    self.node.identity.node_id.hex()
+                ),
+
+                "key": key.hex(),
+
+                "present": record is not None,
+
+                "owner_node_id": (
+                    record.node_id.hex()
+                    if record is not None
+                    else None
+                ),
+
+                "sequence_number": (
+                    record.sequence_number
+                    if record is not None
+                    else None
+                ),
+            }
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+
+            data = {
+                "ok": False,
+
+                "node_id": (
+                    self.node.identity.node_id.hex()
+                ),
+
+                "key": key.hex(),
+
+                "error_type": type(exc).__name__,
+
+                "error": str(exc),
+            }
+
+        self._print_diagnostic(
+            command="localrecord",
+
+            request_id=request_id,
+
+            data=data,
+        )
+
+    async def _find_value(
+            self,
+            args: list[str],
+            *,
+            cache_result: bool = True,
+    ) -> None:
+
+        self._require_ake()
+
+        if not 1 <= len(args) <= 2:
+
+            raise ValueError(
+                "Usage: findvalue "
+                "<Key> [RequestID]"
+            )
+
+        key = self._parse_hex_id(
+            args[0],
+
+            32,
+
+            "DHT key",
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[1:]
+            )
+        )
+
+        started_ns = time.monotonic_ns()
+
+        data = {
+            "node_id": (
+                self.node.identity.node_id.hex()
+            ),
+            "key": key.hex(),
+            "cache_result": cache_result,
+            "local_record_before": None,
+            "found": False,
+            "signature_valid": False,
+            "network_lookup_confirmed": False,
+        }
+
+        try:
+
+            local_record = (
+                await self.node.dht_storage.get(
+                    key
+                )
+            )
+
+            data["local_record_before"] = (
+                local_record is not None
+            )
+
+            record = await self.node.lookup_value(
+                key,
+                cache_result=cache_result,
+            )
+
+            if record is not None:
+
+                validate_node_record(record)
+
+                if node_record_key(
+                    record.node_id
+                ) != key:
+
+                    raise ValueError(
+                        "FIND_VALUE record key mismatch"
+                    )
+
+                data.update({
+                    "found": True,
+
+                    "signature_valid": True,
+
+                    "owner_node_id": (
+                        record.node_id.hex()
+                    ),
+
+                    "addresses": list(
+                        record.addresses
+                    ),
+
+                    "sequence_number": (
+                        record.sequence_number
+                    ),
+
+                    "issued_at": record.issued_at,
+
+                    "expires_at": record.expires_at,
+
+                    "network_lookup_confirmed": (
+                        local_record is None
+                    ),
+                })
+
+            local_after = (
+                await self.node.dht_storage.get(
+                    key
+                )
+            )
+
+            data["local_record_after"] = (
+                local_after is not None
+            )
+
+            data["ok"] = True
+
+        except asyncio.CancelledError:
+            raise
+
+        except Exception as exc:
+
+            data.update({
+                "ok": False,
+
+                "error_type": type(exc).__name__,
+
+                "error": str(exc),
+            })
+
+        finished_ns = time.monotonic_ns()
+
+        data.update({
+            "started_monotonic_ns": started_ns,
+
+            "finished_monotonic_ns": finished_ns,
+
+            "duration_ms": (
+                finished_ns - started_ns
+            ) / 1_000_000,
+        })
+
+        self._print_diagnostic(
+            command=(
+                "findvalue"
+                if cache_result
+                else "findvaluenocache"
+            ),
+            request_id=request_id,
+            data=data,
+        )
+
+
+    async def _lookup_fault(
+        self,
+        args: list[str],
+    ) -> None:
+        """Выполняет lookup с управляемым отказом."""
+
+        self._require_ake()
+
+        if len(args) != 3:
+
+            raise ValueError(
+                "Usage: lookupfault "
+                "<TargetNodeID> "
+                "<VictimNodeID> "
+                "<RequestID>"
+            )
+
+        target_id = self._parse_node_id(
+            args[0]
+        )
+
+        victim_id = self._parse_node_id(
+            args[1]
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[2:]
+            )
+        )
+
+        local_id = self.node.identity.node_id
+
+        if len({
+            local_id,
+            target_id,
+            victim_id,
+        }) != 3:
+
+            raise ValueError(
+                "Source, target and victim "
+                "must be different nodes"
+            )
+
+        fault_dir = (
+            Path(self.node.config.node_state_dir)
+
+            / "experiment_control"
+
+            / request_id
+        )
+
+        fault_dir.mkdir(
+            parents=True,
+            exist_ok=False,
+        )
+
+        ready_path = (
+            fault_dir
+            / "lookup_fault_ready.json"
+        )
+
+        release_path = (
+            fault_dir
+            / "lookup_fault_release.json"
+        )
+
+        table = self.node.routing_table
+
+        target_known_before = (
+            table.get_contact(target_id)
+            is not None
+        )
+
+        initial_contacts = table.closest(
+            target_id,
+
+            limit=self.node.config.k_bucket_size,
+        )
+
+        initial_ids = [
+            contact.node_id
+
+            for contact in initial_contacts
+        ]
+
+        first_batch = initial_ids[
+            :self.node.config.alpha
+        ]
+
+        started_ns = time.monotonic_ns()
+
+        fault_triggered = False
+
+        fault_ready_ns = None
+
+        fault_released_ns = None
+
+        victim_ping_ok = False
+
+        data = {
+            "initiator_node_id": local_id.hex(),
+
+            "target_node_id": target_id.hex(),
+
+            "victim_node_id": victim_id.hex(),
+
+            "target_known_before": (
+                target_known_before
+            ),
+
+            "initial_contact_ids": [
+                item.hex()
+                for item in initial_ids
+            ],
+
+            "first_batch_ids": [
+                item.hex()
+                for item in first_batch
+            ],
+
+            "found": False,
+        }
+
+        def write_control(
+            path: Path,
+            payload: dict,
+        ) -> None:
+
+            temporary = path.with_suffix(
+                ".tmp"
+            )
+
+            temporary.write_text(
+                json.dumps(payload),
+
+                encoding="utf-8",
+            )
+
+            temporary.replace(path)
+
+        async def before_query(
+            contact,
+
+            target: bytes,
+        ) -> None:
+
+            nonlocal fault_triggered
+
+            nonlocal fault_ready_ns
+
+            nonlocal fault_released_ns
+
+            nonlocal victim_ping_ok
+
+            if (
+                contact.node_id != victim_id
+
+                or target != target_id
+
+                or fault_triggered
+            ):
+
+                return
+
+            # Проверяем, что кандидат
+            # действительно доступен перед отказом.
+
+            await self.node.ping(
+                host=contact.host,
+
+                port=contact.port,
+
+                expected_node_id=victim_id,
+
+                update_routing=False,
+            )
+
+            victim_ping_ok = True
+
+            fault_triggered = True
+
+            fault_ready_ns = time.monotonic_ns()
+
+            write_control(
+                ready_path,
+
+                {
+                    "request_id": request_id,
+
+                    "initiator_node_id": (
+                        local_id.hex()
+                    ),
+
+                    "target_node_id": (
+                        target_id.hex()
+                    ),
+
+                    "victim_node_id": (
+                        victim_id.hex()
+                    ),
+
+                    "lookup_started_monotonic_ns": (
+                        started_ns
+                    ),
+
+                    "ready_monotonic_ns": (
+                        fault_ready_ns
+                    ),
+
+                    "victim_ping_ok": True,
+                },
+            )
+
+            # Ожидаем фактического завершения
+            # процесса кандидата.
+
+            deadline = (
+                time.monotonic() + 15.0
+            )
+
+            while not release_path.exists():
+
+                if time.monotonic() >= deadline:
+
+                    raise TimeoutError(
+                        "Lookup fault release timeout"
+                    )
+
+                await asyncio.sleep(0.02)
+
+            release = json.loads(
+                release_path.read_text(
+                    encoding="utf-8"
+                )
+            )
+
+            if (
+                release.get("request_id")
+                != request_id
+
+                or release.get("victim_node_id")
+                != victim_id.hex()
+
+                or release.get("victim_stopped")
+                is not True
+            ):
+
+                raise RuntimeError(
+                    "Invalid lookup fault release"
+                )
+
+            fault_released_ns = (
+                time.monotonic_ns()
+            )
+
+            # После выхода из callback
+            # выполняется настоящий FIND_NODE
+            # к уже отключённому кандидату.
+
+        try:
+
+            if target_known_before:
+
+                raise RuntimeError(
+                    "Target is already known"
+                )
+
+            if victim_id not in first_batch:
+
+                raise RuntimeError(
+                    "Victim is not in first lookup batch"
+                )
+
+            result = await self.node.lookup_node(
+                target_id,
+
+                collect_trace=True,
+
+                before_query=before_query,
+            )
+
+            trace = [
+                asdict(event)
+
+                for event
+                in (result.trace or [])
+            ]
+
+            victim_failures = [
+                event
+
+                for event in trace
+
+                if (
+                    event["peer_node_id"]
+                    == victim_id.hex()
+
+                    and event["status"] in (
+                        "error",
+
+                        "timeout_or_connection_error",
+                    )
+                )
+            ]
+
+            intermediate_nodes = sorted({
+                event["peer_node_id"]
+
+                for event in trace
+
+                if (
+                    event["status"] == "success"
+
+                    and event["peer_node_id"]
+                    not in (
+                        local_id.hex(),
+
+                        target_id.hex(),
+
+                        victim_id.hex(),
+                    )
+                )
+            })
+
+            discovered_via = sorted({
+                event["peer_node_id"]
+
+                for event in trace
+
+                if (
+                    event["status"] == "success"
+
+                    and event["peer_node_id"]
+                    not in (
+                        local_id.hex(),
+
+                        target_id.hex(),
+
+                        victim_id.hex(),
+                    )
+
+                    and target_id.hex()
+                    in event["returned_contacts"]
+                )
+            })
+
+            data.update({
+                "ok": True,
+
+                "found": result.found,
+
+                "rpc_count": result.rpc_count,
+
+                "iterations": result.iterations,
+
+                "timeouts": result.timeouts,
+
+                "duration_ms": (
+                    result.duration_ms
+                ),
+
+                "verification_count": (
+                    result.verification_count
+                ),
+
+                "verification_failures": (
+                    result.verification_failures
+                ),
+
+                "victim_failure_observed": (
+                    bool(victim_failures)
+                ),
+
+                "victim_failure_events": (
+                    victim_failures
+                ),
+
+                "intermediate_nodes": (
+                    intermediate_nodes
+                ),
+
+                "target_discovered_via": (
+                    discovered_via
+                ),
+
+                "closest_contacts": [
+                    self._contact_to_json(contact)
+
+                    for contact
+                    in result.closest_contacts
+                ],
+
+                "trace": trace,
+            })
+
+        except asyncio.CancelledError:
+
+            raise
+
+        except Exception as exc:
+
+            data.update({
+                "ok": False,
+
+                "error_type": (
+                    type(exc).__name__
+                ),
+
+                "error": str(exc),
+            })
+
+        data.update({
+            "fault_triggered": (
+                fault_triggered
+            ),
+
+            "victim_ping_ok": (
+                victim_ping_ok
+            ),
+
+            "started_monotonic_ns": (
+                started_ns
+            ),
+
+            "fault_ready_monotonic_ns": (
+                fault_ready_ns
+            ),
+
+            "fault_released_monotonic_ns": (
+                fault_released_ns
+            ),
+
+            "finished_monotonic_ns": (
+                time.monotonic_ns()
+            ),
+        })
+
+        data["passed"] = (
+            data.get("ok") is True
+
+            and data.get("found") is True
+
+            and not target_known_before
+
+            and fault_triggered
+
+            and victim_ping_ok
+
+            and fault_released_ns is not None
+
+            and data.get(
+                "victim_failure_observed"
+            ) is True
+
+            and bool(
+                data.get("target_discovered_via")
+            )
+        )
+
+        self._print_diagnostic(
+            command="lookupfault",
+
+            request_id=request_id,
+
+            data=data,
+        )
+
+
+    async def _diagnostic_pool_create(
+        self,
+        args: list[str],
+    ) -> None:
+        """Регистрирует пул для эксперимента."""
+
+        self._require_ake()
+
+        if not 1 <= len(args) <= 2:
+            raise ValueError(
+                "Usage: poolcreate "
+                "<NodeID> [RequestID]"
+            )
+
+        destination = self._parse_node_id(
+            args[0]
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[1:]
+            )
+        )
+
+        data = {
+            "node_id": (
+                self.node.identity.node_id.hex()
+            ),
+
+            "destination_node_id": (
+                destination.hex()
+            ),
+        }
+
+        try:
+
+            created = (
+                self.node.register_tunnel_pool(
+                    destination
+                )
+            )
+
+            data.update({
+                "ok": True,
+
+                "created": created,
+
+                "registered": (
+                    self.node.tunnel_pool
+                    .is_registered(destination)
+                ),
+
+                "target_size": (
+                    self.node.tunnel_pool
+                    .target_size
+                ),
+
+                "automatic_maintenance": True,
+            })
+
+        except Exception as exc:
+
+            data.update({
+                "ok": False,
+
+                "error_type": type(exc).__name__,
+
+                "error": str(exc),
+            })
+
+        self._print_diagnostic(
+            command="poolcreate",
+
+            request_id=request_id,
+
+            data=data,
+        )
+
+
+    async def _diagnostic_pool_info(
+        self,
+        args: list[str],
+    ) -> None:
+        """Возвращает рабочие туннели и маршруты."""
+
+        self._require_ake()
+
+        if not 1 <= len(args) <= 2:
+            raise ValueError(
+                "Usage: poolinfo "
+                "<NodeID> [RequestID]"
+            )
+
+        destination = self._parse_node_id(
+            args[0]
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[1:]
+            )
+        )
+
+        data = {
+            "node_id": (
+                self.node.identity.node_id.hex()
+            ),
+
+            "destination_node_id": (
+                destination.hex()
+            ),
+        }
+
+        try:
+
+            pool = self.node.tunnel_pool
+
+            if pool is None:
+
+                raise RuntimeError(
+                    "Tunnel pool is unavailable"
+                )
+
+            status = (
+                self.node.get_tunnel_pool_status(
+                    destination
+                )
+            )
+
+            entries = pool.get_active_entries(
+                destination
+            )
+
+            tunnels = []
+
+            for entry in entries:
+
+                tunnel = entry.tunnel
+
+                route = tunnel.route
+
+                tunnel_id = entry.tunnel_id
+
+                tunnels.append({
+                    "tunnel_id": tunnel_id.hex(),
+
+                    "source_node_id": (
+                        route.source_node_id.hex()
+                    ),
+
+                    "destination_node_id": (
+                        route.destination_node_id.hex()
+                    ),
+
+                    "relay_node_ids": [
+                        node_id.hex()
+
+                        for node_id
+                        in route.relay_node_ids
+                    ],
+
+                    "route": [
+                        node_id.hex()
+
+                        for node_id
+                        in route.nodes
+                    ],
+
+                    "relay_count": (
+                        route.relay_count
+                    ),
+
+                    "hop_count": (
+                        route.hop_count
+                    ),
+
+                    "state": entry.state.value,
+
+                    "active": entry.is_active,
+
+                    "remaining_ttl": (
+                        entry.remaining_ttl()
+                    ),
+
+                    "e2e_established": (
+                        self.node
+                        .is_tunnel_e2e_established(
+                            tunnel_id
+                        )
+                    ),
+                })
+
+            data.update({
+                "ok": True,
+
+                "registered": (
+                    pool.is_registered(
+                        destination
+                    )
+                ),
+
+                "target_size": status.target_size,
+
+                "active_count": status.active_count,
+
+                "missing_count": (
+                    status.missing_count
+                ),
+
+                "is_ready": status.is_ready,
+
+                "is_available": (
+                    status.is_available
+                ),
+
+                "refilling": (
+                    self.node.is_tunnel_pool_refilling(
+                        destination
+                    )
+                ),
+
+                "primary_tunnel_id": (
+                    status.primary_tunnel_id.hex()
+
+                    if status.primary_tunnel_id
+                    is not None
+
+                    else None
+                ),
+
+                "active_tunnel_ids": [
+                    tunnel_id.hex()
+
+                    for tunnel_id
+                    in status.active_tunnel_ids
+                ],
+
+                "tunnels": tunnels,
+            })
+
+        except Exception as exc:
+
+            data.update({
+                "ok": False,
+
+                "error_type": (
+                    type(exc).__name__
+                ),
+
+                "error": str(exc),
+            })
+
+        data["monotonic_ns"] = (
+            time.monotonic_ns()
+        )
+
+        self._print_diagnostic(
+            command="poolinfo",
+
+            request_id=request_id,
+
+            data=data,
+        )
+
+
+    async def _diagnostic_send_test(
+        self,
+        args: list[str],
+    ) -> None:
+        """Отправляет синтетическое тестовое сообщение."""
+
+        self._require_ake()
+
+        if not 2 <= len(args) <= 3:
+
+            raise ValueError(
+                "Usage: sendtest "
+                "<TunnelID> <MessageID> "
+                "[RequestID]"
+            )
+
+        tunnel_id = self._parse_tunnel_id(
+            args[0]
+        )
+
+        message_id = self._parse_hex_id(
+            args[1],
+
+            16,
+
+            "MessageID",
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[2:]
+            )
+        )
+
+        # Используем только синтетические данные,
+        # а не реальные пользовательские сообщения.
+
+        content = (
+            b"SPRINT6_RELAY_FAILURE:"
+            + message_id.hex().encode("ascii")
+        )
+
+        started_ns = time.monotonic_ns()
+
+        data = {
+            "node_id": (
+                self.node.identity.node_id.hex()
+            ),
+
+            "requested_tunnel_id": (
+                tunnel_id.hex()
+            ),
+
+            "message_id": message_id.hex(),
+
+            "content_sha256": (
+                hashlib.sha256(content)
+                .hexdigest()
+            ),
+
+            "content_size": len(content),
+
+            "acknowledged": False,
+        }
+
+        try:
+
+            ack = await self.node.send_app_message(
+                tunnel_id,
+
+                content,
+
+                message_id=message_id,
+            )
+
+            acknowledged = (
+                ack["message_id"] == message_id
+
+                and ack["recipient_node_id"]
+                == self.node.identity.node_id
+            )
+
+            data.update({
+                "ok": acknowledged,
+
+                "acknowledged": acknowledged,
+
+                "ack_message_id": (
+                    ack["message_id"].hex()
+                ),
+
+                "ack_sender_node_id": (
+                    ack["sender_node_id"].hex()
+                ),
+
+                "ack_recipient_node_id": (
+                    ack["recipient_node_id"].hex()
+                ),
+            })
+
+        except asyncio.CancelledError:
+
+            raise
+
+        except Exception as exc:
+
+            data.update({
+                "ok": False,
+
+                "error_type": type(exc).__name__,
+
+                "error": str(exc),
+            })
+
+        finished_ns = time.monotonic_ns()
+
+        data.update({
+            "started_monotonic_ns": (
+                started_ns
+            ),
+
+            "finished_monotonic_ns": (
+                finished_ns
+            ),
+
+            "duration_ms": (
+                finished_ns - started_ns
+            ) / 1_000_000,
+        })
+
+        self._print_diagnostic(
+            command="sendtest",
+
+            request_id=request_id,
+
+            data=data,
+        )
+
+
+    async def _diagnostic_message_check(
+        self,
+        args: list[str],
+    ) -> None:
+        """Проверяет получение контрольного сообщения."""
+
+        self._require_ake()
+
+        if not 2 <= len(args) <= 3:
+
+            raise ValueError(
+                "Usage: messagecheck "
+                "<SenderID> <MessageID> "
+                "[RequestID]"
+            )
+
+        sender_id = self._parse_node_id(
+            args[0]
+        )
+
+        message_id = self._parse_hex_id(
+            args[1],
+
+            16,
+
+            "MessageID",
+        )
+
+        request_id = (
+            self._diagnostic_request_id(
+                args[2:]
+            )
+        )
+
+        expected_content = (
+            b"SPRINT6_RELAY_FAILURE:"
+            + message_id.hex().encode("ascii")
+        )
+
+        data = {
+            "node_id": (
+                self.node.identity.node_id.hex()
+            ),
+
+            "sender_node_id": sender_id.hex(),
+
+            "message_id": message_id.hex(),
+
+            "present": False,
+
+            "content_matches": False,
+        }
+
+        try:
+
+            manager = self.node.app_manager
+
+            if (
+                manager is None
+
+                or manager.message_storage
+                is None
+            ):
+
+                raise RuntimeError(
+                    "Application storage unavailable"
+                )
+
+            record = manager.message_storage.get(
+                sender_id,
+
+                message_id,
+            )
+
+            if record is not None:
+
+                incoming = (
+                    record.direction
+                    == MessageDirection.INCOMING
+                )
+
+                content_matches = (
+                    record.content
+                    == expected_content
+                )
+
+                data.update({
+                    "present": True,
+
+                    "incoming": incoming,
+
+                    "recipient_node_id": (
+                        record.recipient_node_id.hex()
+                    ),
+
+                    "content_matches": (
+                        content_matches
+                    ),
+
+                    "content_sha256": (
+                        hashlib.sha256(
+                            record.content
+                        ).hexdigest()
+                    ),
+
+                    "content_size": (
+                        len(record.content)
+                    ),
+
+                    "delivered": (
+                        incoming
+
+                        and content_matches
+
+                        and record.recipient_node_id
+                        == self.node.identity.node_id
+                    ),
+                })
+
+            data["ok"] = True
+
+        except Exception as exc:
+
+            data.update({
+                "ok": False,
+
+                "error_type": type(exc).__name__,
+
+                "error": str(exc),
+            })
+
+        data["monotonic_ns"] = (
+            time.monotonic_ns()
+        )
+
+        self._print_diagnostic(
+            command="messagecheck",
+
+            request_id=request_id,
+
+            data=data,
+        )
+
+    async def _find_value_no_cache(
+        self,
+        args: list[str],
+    ) -> None:
+        """Диагностический FIND_VALUE без кеширования."""
+
+        await self._find_value(
+            args,
+            cache_result=False,
+        )
+
+
+
+

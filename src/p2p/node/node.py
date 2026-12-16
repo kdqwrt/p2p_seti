@@ -27,6 +27,7 @@ from p2p.tunnel.route_selector import (
     SelectedRoute,
     RouteSelectionError,
 )
+from p2p.tunnel.relay_profiles import RelayProfileStore
 from p2p.dht.storage import (
     DHTStorage,
     RecordRollbackError,
@@ -60,7 +61,7 @@ from p2p.dht.maintenance import ReplicaMaintenance
 from p2p.dht.alias_maintenance import AliasReplicaMaintenance
 import asyncio
 import ssl
-
+from p2p.tunnel.relay_rating import calculate_relay_rating
 
 from p2p.dht.alias_storage import AliasStorage
 from p2p.dht.alias_records import (
@@ -176,7 +177,23 @@ from p2p.tunnel.recovery import (
     TunnelRecoveryResult,
 )
 from collections.abc import Awaitable, Callable
+from p2p.file_transfer.manager import (
+    FileTransferManager,
+    FileTransferResult,
+)
 
+from p2p.file_transfer.storage import (
+    FileTransferStorage,
+)
+
+from p2p.file_transfer.models import (
+    FileTransferError,
+)
+
+from p2p.file_transfer.messages import (
+    FileProtocolError,
+    is_file_message,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -292,6 +309,12 @@ class Node:
             k_bucket_size=config.k_bucket_size,
         )
 
+        self.relay_profiles = RelayProfileStore(
+            alpha=config.relay_profile_ema_alpha,
+            max_profiles=config.relay_profile_max_entries,
+            ttl_seconds=config.relay_profile_ttl_seconds,
+        )
+
         self.route_selector = RouteSelector(
             local_contact=self.local_contact,
             lookup=self._lookup_tunnel_candidates,
@@ -300,6 +323,9 @@ class Node:
             max_hops=config.tunnel_max_hops,
             alpha=config.alpha,
             selection_timeout=config.tunnel_build_timeout,
+            strategy=config.relay_selection_strategy,
+            relay_profiles=self.relay_profiles,
+            diversity_mode=config.relay_diversity_mode,
         )
 
         # Общее локальное хранилище туннелей.
@@ -315,6 +341,9 @@ class Node:
         self._e2e_delivery_handler = None
         self.app_manager: ApplicationMessageManager | None = None
         self.app_storage: ApplicationMessageStorage | None = None
+        self.file_storage: FileTransferStorage | None = None
+        self.file_manager: FileTransferManager | None = None
+        self._file_maintenance_task: asyncio.Task | None = None
         self._app_delivery_handler = None
         self.tunnel_health_checker: TunnelHealthChecker | None = None
         self.tunnel_maintenance: TunnelMaintenance | None = None
@@ -399,6 +428,25 @@ class Node:
                 ack_timeout=self.config.tunnel_ack_timeout,
                 message_storage=self.app_storage,
             )
+
+            # Sprint 7: file transfer subsystem.
+            if config.file_transfer_enabled:
+                self.file_storage = FileTransferStorage(
+                    node_state_dir=config.node_state_dir,
+                    max_file_size=config.file_max_size,
+                    max_chunk_size=config.file_chunk_size,
+                    max_active_transfers=config.file_max_active_transfers,
+                    timeout_seconds=config.file_timeout_seconds,
+                )
+                self.file_manager = FileTransferManager(
+                    storage=self.file_storage,
+                    send=self._send_file_e2e,
+                    chunk_size=config.file_chunk_size,
+                    max_file_size=config.file_max_size,
+                    ack_timeout_ms=config.file_ack_timeout_ms,
+                    max_retries=config.file_max_retries,
+                    max_active_transfers=config.file_max_active_transfers,
+                )
 
             self.tunnel_health_checker = TunnelHealthChecker(
                 storage=self.tunnel_storage,
@@ -836,6 +884,26 @@ class Node:
                         f"{self.local_node_label}"
                     ),
                 )
+        # Sprint 7: file maintenance.
+
+        if self.file_manager is not None:
+
+            if (
+                self._file_maintenance_task is None
+
+                or self._file_maintenance_task.done()
+            ):
+
+                self._file_maintenance_task = (
+                    asyncio.create_task(
+                        self._file_maintenance_loop(),
+
+                        name=(
+                            "file-maintenance-"
+                            f"{self.local_node_label}"
+                        ),
+                    )
+                )
 
 
     async def run(self) -> None:
@@ -843,6 +911,23 @@ class Node:
         await self.server.serve_forever()
 
     async def stop(self) -> None:
+        # Sprint 7: stop file maintenance.
+
+        if self._file_maintenance_task is not None:
+
+            self._file_maintenance_task.cancel()
+
+            await asyncio.gather(
+                self._file_maintenance_task,
+                return_exceptions=True,
+            )
+
+            self._file_maintenance_task = None
+
+        if self.file_manager is not None:
+
+            await self.file_manager.close()
+
 
         if self._tunnel_maintenance_task is not None:
             self._tunnel_maintenance_task.cancel()
@@ -2699,34 +2784,107 @@ class Node:
         )
 
     async def _verify_tunnel_candidate(
-        self,
-        contact: Contact,
+            self,
+            contact: Contact,
     ) -> bool:
-        """Проверка доступности участника туннеля."""
+        """Verify a tunnel candidate and update its profile."""
 
         if not self.ake_enabled:
             return False
 
         try:
-            await self.ping(
+            latency_ms = await self.ping(
                 host=contact.host,
                 port=contact.port,
                 expected_node_id=contact.node_id,
                 update_routing=False,
             )
 
-            return True
-
         except asyncio.CancelledError:
             raise
 
         except (
-            OSError,
-            RpcError,
-            PayloadError,
-            TimeoutError,
+                OSError,
+                RpcError,
+                PayloadError,
+                TimeoutError,
         ):
+
+            profile = self.relay_profiles.observe(
+                contact,
+                successful=False,
+            )
+
+            logger.debug(
+                "local_node=%s "
+                "event=relay_probe_failed "
+                "peer=%s "
+                "success_ema=%.6f "
+                "consecutive_failures=%d",
+                self.local_node_label,
+                contact.node_id.hex(),
+                profile.success_ema,
+                profile.consecutive_failures,
+            )
+
             return False
+
+        profile = self.relay_profiles.observe(
+            contact,
+            successful=True,
+            latency_ms=latency_ms,
+        )
+
+        logger.debug(
+            "local_node=%s "
+            "event=relay_probe_success "
+            "peer=%s "
+            "latency_ms=%.3f "
+            "latency_ema_ms=%.3f "
+            "success_ema=%.6f",
+            self.local_node_label,
+            contact.node_id.hex(),
+            latency_ms,
+            profile.latency_ema_ms,
+            profile.success_ema,
+        )
+
+        return True
+
+    def get_relay_profiles(self) -> list[dict]:
+        """Return local relay profiles with calculated ratings."""
+
+        result = []
+
+        for item in self.relay_profiles.snapshot():
+
+            node_id = bytes.fromhex(
+                item["node_id"]
+            )
+
+            profile = self.relay_profiles.get(
+                node_id
+            )
+
+            if profile is None:
+                continue
+
+            result.append({
+                **item,
+
+                "rating": calculate_relay_rating(
+                    profile
+                ),
+            })
+
+        result.sort(
+            key=lambda item: (
+                -item["rating"],
+                item["node_id"],
+            )
+        )
+
+        return result
 
     async def select_tunnel_route(
         self,
@@ -2900,8 +3058,9 @@ class Node:
         if not entry.is_active:
             return False
 
-        # Низкоуровневый обработчик сохраняется
-        # для существующих E2E-тестов.
+        # Сохраняем существующий низкоуровневый
+        # обработчик для совместимости с E2E-тестами.
+
         if self._e2e_delivery_handler is not None:
             accepted = await self._e2e_delivery_handler(
                 entry,
@@ -2910,7 +3069,71 @@ class Node:
 
             return accepted is True
 
-        # Обычный прикладной обмен.
+        # Sprint 7: файловый протокол.
+
+        if is_file_message(plaintext):
+
+            if self.file_manager is None:
+                logger.warning(
+                    "local_node=%s "
+                    "event=file_service_disabled",
+                    self.local_node_label,
+                )
+
+                return False
+
+            route = entry.tunnel.route
+
+            if entry.role == TunnelRole.SOURCE:
+
+                peer_node_id = (
+                    route.destination_node_id
+                )
+
+            elif entry.role == TunnelRole.DESTINATION:
+
+                peer_node_id = (
+                    route.source_node_id
+                )
+
+            else:
+
+                return False
+
+            try:
+
+                await self.file_manager.handle_message(
+                    peer_node_id,
+                    plaintext,
+                )
+
+                # Неожиданный, но корректно сформированный
+                # ACK не должен разрушать E2E-сессию.
+                return True
+
+            except asyncio.CancelledError:
+
+                raise
+
+            except (
+                    FileProtocolError,
+                    FileTransferError,
+                    OSError,
+            ) as exc:
+
+                logger.warning(
+                    "local_node=%s "
+                    "event=file_message_rejected "
+                    "peer=%s "
+                    "error_type=%s",
+                    self.local_node_label,
+                    peer_node_id.hex(),
+                    type(exc).__name__,
+                )
+
+                return False
+
+
         if self.app_manager is None:
             return False
 
@@ -2969,6 +3192,298 @@ class Node:
             tunnel_id,
             plaintext,
         )
+
+    def _get_file_peer(
+        self,
+        entry,
+    ) -> bytes:
+
+        route = entry.tunnel.route
+
+        if entry.role == TunnelRole.SOURCE:
+
+            return route.destination_node_id
+
+        if entry.role == TunnelRole.DESTINATION:
+
+            return route.source_node_id
+
+        raise FileTransferError(
+            "File transfer requires tunnel endpoint"
+        )
+
+    def _select_file_tunnel(
+        self,
+        peer_node_id: bytes,
+    ) -> bytes:
+        """Select an established E2E tunnel to the peer."""
+
+        if (
+            type(peer_node_id) is not bytes
+
+            or len(peer_node_id) != 32
+        ):
+
+            raise FileTransferError(
+                "Invalid file transfer peer NodeID"
+            )
+
+        if peer_node_id == self.identity.node_id:
+
+            raise FileTransferError(
+                "Cannot transfer a file to local node"
+            )
+
+        candidates = []
+
+        for entry in self.tunnel_storage.active_entries():
+
+            if entry.role not in {
+                TunnelRole.SOURCE,
+                TunnelRole.DESTINATION,
+            }:
+
+                continue
+
+            if self._get_file_peer(entry) != peer_node_id:
+
+                continue
+
+            if entry.is_expired():
+
+                continue
+
+            if not self.is_tunnel_e2e_established(
+                entry.tunnel_id
+            ):
+
+                continue
+
+            candidates.append(entry)
+
+        if not candidates:
+
+            raise FileTransferError(
+                "No established E2E tunnel to file peer"
+            )
+
+        selected = max(
+            candidates,
+
+            key=lambda entry: (
+                entry.remaining_ttl()
+            ),
+        )
+
+        return selected.tunnel_id
+
+    async def _send_file_e2e(
+            self,
+            peer_node_id: bytes,
+            plaintext: bytes,
+    ) -> None:
+        """Send file data using an established secure tunnel."""
+
+        if not self.ake_enabled or self.file_manager is None:
+            raise FileTransferError(
+                "File transfer service is disabled"
+            )
+
+        try:
+            tunnel_id = self._select_file_tunnel(
+                peer_node_id
+            )
+
+        except FileTransferError as exc:
+            raise ConnectionError(
+                "No available secure file transfer tunnel"
+            ) from exc
+
+        try:
+            await self.send_e2e_data(
+                tunnel_id,
+                plaintext,
+            )
+
+        except asyncio.CancelledError:
+            raise
+
+        except (
+                TunnelDataError,
+                E2EError,
+                RpcError,
+                OSError,
+                TimeoutError,
+        ) as exc:
+
+            entry = self.tunnel_storage.get(
+                tunnel_id
+            )
+
+            if (
+                    entry is not None
+                    and entry.is_active
+                    and not entry.is_expired()
+            ):
+                entry.state_machine.mark_degraded(
+                    "file_delivery_failed"
+                )
+
+            if self.e2e_sessions is not None:
+                self.e2e_sessions.fail(
+                    tunnel_id
+                )
+
+            self.cleanup_tunnel_resources()
+
+            logger.warning(
+                "local_node=%s "
+                "event=file_tunnel_failed "
+                "tunnel_id=%s peer=%s error_type=%s",
+                self.local_node_label,
+                tunnel_id.hex(),
+                peer_node_id.hex(),
+                type(exc).__name__,
+            )
+
+            raise ConnectionError(
+                "Secure file transfer tunnel failed"
+            ) from exc
+
+    async def send_file(
+        self,
+        tunnel_id: bytes,
+        path,
+    ) -> FileTransferResult:
+        """Send a file to the endpoint of a secure tunnel."""
+
+        if self.file_manager is None:
+
+            raise FileTransferError(
+                "File transfer service is disabled"
+            )
+
+        resolved_id = self._resolve_app_tunnel_id(
+            tunnel_id
+        )
+
+        entry = self.tunnel_storage.get(
+            resolved_id
+        )
+
+        if entry is None:
+
+            raise FileTransferError(
+                "File transfer tunnel not found"
+            )
+
+        peer_node_id = self._get_file_peer(
+            entry
+        )
+
+        return await self.file_manager.send_file(
+            peer_node_id,
+            path,
+        )
+
+    async def send_file_to(
+        self,
+        peer_node_id: bytes,
+        path,
+    ) -> FileTransferResult:
+        """Send a file through an available E2E tunnel."""
+
+        if self.file_manager is None:
+
+            raise FileTransferError(
+                "File transfer service is disabled"
+            )
+
+        self._select_file_tunnel(
+            peer_node_id
+        )
+
+        return await self.file_manager.send_file(
+            peer_node_id,
+            path,
+        )
+
+    def get_file_transfers(
+        self,
+    ) -> list[dict]:
+
+        if self.file_manager is None:
+
+            return []
+
+        return self.file_manager.list_transfers()
+
+    def get_received_files(
+        self,
+    ) -> list[dict]:
+
+        if self.file_manager is None:
+
+            return []
+
+        return self.file_manager.list_received_files()
+
+    async def _file_maintenance_loop(
+        self,
+    ) -> None:
+        """Periodically clean incomplete file transfers."""
+
+        interval = max(
+            1.0,
+
+            min(
+                30.0,
+
+                self.config.file_timeout_seconds / 4,
+            ),
+        )
+
+        try:
+
+            while True:
+
+                await asyncio.sleep(interval)
+
+                if self.file_manager is None:
+
+                    return
+
+                try:
+
+                    expired = await (
+                        self.file_manager.cleanup_expired()
+                    )
+
+                    if expired:
+
+                        logger.info(
+                            "local_node=%s "
+                            "event=file_transfers_expired "
+                            "count=%d",
+                            self.local_node_label,
+                            expired,
+                        )
+
+                except asyncio.CancelledError:
+
+                    raise
+
+                except Exception:
+
+                    logger.exception(
+                        "local_node=%s "
+                        "event=file_maintenance_error",
+                        self.local_node_label,
+                    )
+
+        except asyncio.CancelledError:
+
+            raise
 
     def cleanup_e2e_sessions(self) -> None:
         """Очищает недействительные E2E-сессии."""

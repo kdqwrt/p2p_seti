@@ -1,0 +1,25 @@
+
+from typing import Final
+
+
+FILE_PROTOCOL_VERSION: Final[int] = 1
+
+FILE_TRANSFER_ID_SIZE: Final[int] = 16
+FILE_HASH_SIZE: Final[int] = 32
+
+MIN_FILE_CHUNK_SIZE: Final[int] = 1024
+MAX_FILE_CHUNK_SIZE: Final[int] = 48 * 1024
+
+DEFAULT_FILE_CHUNK_SIZE: Final[int] = 48 * 1024
+DEFAULT_MAX_FILE_SIZE: Final[int] = 100 * 1024 * 1024
+
+DEFAULT_FILE_TIMEOUT_SECONDS: Final[int] = 300
+DEFAULT_FILE_ACK_TIMEOUT_MS: Final[int] = 15000
+DEFAULT_FILE_MAX_RETRIES: Final[int] = 3
+
+DEFAULT_MAX_ACTIVE_TRANSFERS: Final[int] = 8
+
+MAX_FILENAME_BYTES: Final[int] = 200
+
+FILE_RECEIVE_DIRECTORY: Final[str] = "received_files"
+FILE_PARTIAL_DIRECTORY: Final[str] = ".partial"

@@ -31,7 +31,9 @@ from p2p.dht.records import (
     node_record_key,
     MAX_TTL_SECONDS,
 )
-
+from p2p.protocol.contact import Contact, validate_contact
+from p2p.tunnel.models import TunnelRoute
+from p2p.tunnel.route_selector import SelectedRoute
 
 
 logger = logging.getLogger(__name__)
@@ -50,12 +52,21 @@ class NodeConsole:
             "status": self._status,
             "tunnels": self._tunnels,
             "connect": self._connect,
+            "connectroute": self._connectroute,
             "pool": self._pool,
             "close": self._close,
             "send": self._send,
             "sendto": self._sendto,
             "alias": self._alias,
             "sendalias": self._sendalias,
+            "sendfile": self._sendfile,
+            "sendfileto": self._sendfileto,
+            "sendfilealias": self._sendfilealias,
+            "files": self._files,
+            "transfers": self._transfers,
+            "filequota": self._filequota,
+            "filetest": self._filetest,
+            "filecheck": self._filecheck,
             "exit": self._exit,
             "quit": self._exit,
             "history": self._history,
@@ -73,6 +84,7 @@ class NodeConsole:
             "sendtest": self._diagnostic_send_test,
             "messagecheck": self._diagnostic_message_check,
             "findvaluenocache": self._find_value_no_cache,
+            "profiles": self._profiles,
         }
 
         self.node.set_app_delivery_handler(
@@ -202,6 +214,7 @@ class NodeConsole:
         print("      Show local tunnels")
 
         print("  connect <NodeID>")
+        print("  connectroute <RouteJSON>")
         print("      Establish secure E2E tunnel")
 
         print("  pool create <NodeID>")
@@ -230,6 +243,14 @@ class NodeConsole:
 
         print('  sendalias <name> "message"')
         print("      Send message using alias")
+
+        print('  sendfile <TunnelID> "path"')
+        print('  sendfileto <NodeID> "path"')
+        print('  sendfilealias <name> "path"')
+        print("      Send file via established E2E; use C:/path on Windows")
+        print("  files / transfers / filequota")
+        print('  filetest <TunnelID> "path" [RequestID]')
+        print("  filecheck <SenderID> <TransferID> [RequestID]")
 
         print("  history [NodeID]")
         print("      Show message history")
@@ -274,6 +295,9 @@ class NodeConsole:
         print("  messagecheck <SenderID> <MessageID> [RequestID]")
 
         print("  findvaluenocache <Key> [RequestID]")
+
+        print("  profiles [RequestID]")
+        print("      Export relay profiles and ratings as JSON")
 
         print("  exit / quit")
         print("      Stop the node")
@@ -580,6 +604,282 @@ class NodeConsole:
 
             print(
                 f"  {role}: {node_id.hex()}"
+            )
+
+        print("-" * 60)
+
+    async def _connectroute(
+            self,
+            args: list[str],
+    ) -> None:
+        """Build a secure tunnel using explicit public contacts."""
+
+        self._require_ake()
+
+        if len(args) != 1:
+            raise ValueError(
+                "Usage: connectroute <RouteJSON>"
+            )
+
+        if self.node.tunnel_manager is None:
+            raise ValueError(
+                "Tunnel manager is unavailable"
+            )
+
+        path = Path(args[0])
+
+        if not path.is_file():
+            raise ValueError(
+                "Route file does not exist"
+            )
+
+        if path.stat().st_size > 1024 * 1024:
+            raise ValueError(
+                "Route file is too large"
+            )
+
+        data = json.loads(
+            path.read_text(
+                encoding="utf-8-sig"
+            )
+        )
+
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != 1
+        ):
+            raise ValueError(
+                "Invalid route file schema"
+            )
+
+        raw_contacts = data.get("contacts")
+
+        if not isinstance(raw_contacts, list):
+            raise ValueError(
+                "Contacts must be a list"
+            )
+
+        expected_count = (
+            self.node.config.tunnel_relay_count + 2
+        )
+
+        if len(raw_contacts) != expected_count:
+            raise ValueError(
+                f"Expected {expected_count} contacts"
+            )
+
+        contacts = []
+
+        for raw in raw_contacts:
+
+            if (
+                not isinstance(raw, dict)
+                or set(raw) != {
+                    "node_id",
+                    "identity_algorithm",
+                    "identity_public_key",
+                    "host",
+                    "port",
+                }
+            ):
+                raise ValueError(
+                    "Invalid contact fields"
+                )
+
+            if raw["identity_algorithm"] != "ed25519":
+                raise ValueError(
+                    "Ed25519 identity required"
+                )
+
+            if not all(
+                isinstance(raw[field], str)
+                for field in (
+                    "node_id",
+                    "identity_public_key",
+                    "host",
+                )
+            ):
+                raise ValueError(
+                    "Invalid contact field types"
+                )
+
+            if type(raw["port"]) is not int:
+                raise ValueError(
+                    "Port must be an integer"
+                )
+
+            node_id = self._parse_hex_id(
+                raw["node_id"],
+                32,
+                "NodeID",
+            )
+
+            public_key = self._parse_hex_id(
+                raw["identity_public_key"],
+                32,
+                "Public key",
+            )
+
+            contact = Contact(
+                node_id=node_id,
+                identity_algorithm="ed25519",
+                identity_public_key=public_key,
+                host=raw["host"],
+                port=raw["port"],
+            )
+
+            validate_contact(contact)
+
+            contacts.append(contact)
+
+        contacts = tuple(contacts)
+
+        if contacts[0] != self.node.local_contact:
+            raise ValueError(
+                "Route source does not match local contact"
+            )
+
+        if len({
+            contact.node_id
+            for contact in contacts
+        }) != len(contacts):
+            raise ValueError(
+                "Duplicate route participant"
+            )
+
+        if len({
+            (contact.host, contact.port)
+            for contact in contacts
+        }) != len(contacts):
+            raise ValueError(
+                "Duplicate route endpoint"
+            )
+
+        route = TunnelRoute(
+            source_node_id=contacts[0].node_id,
+
+            relay_node_ids=tuple(
+                contact.node_id
+                for contact in contacts[1:-1]
+            ),
+
+            destination_node_id=contacts[-1].node_id,
+
+            max_hops=(
+                self.node.config.tunnel_max_hops
+            ),
+        )
+
+        selected = SelectedRoute(
+            route=route,
+            contacts=contacts,
+        )
+
+        started = time.monotonic()
+
+        print("Building fixed secure tunnel...")
+
+        tunnel = (
+            await self.node.tunnel_manager
+            .build_selected_route(selected)
+        )
+
+        build_duration_ms = (
+            time.monotonic() - started
+        ) * 1000
+
+        e2e_started = time.monotonic()
+
+        try:
+
+            print("Establishing E2E session...")
+
+            await self.node.establish_tunnel_e2e(
+                tunnel.tunnel_id
+            )
+
+            if not self.node.is_tunnel_e2e_established(
+                tunnel.tunnel_id
+            ):
+                raise RuntimeError(
+                    "E2E session was not established"
+                )
+
+        except BaseException:
+
+            try:
+
+                await self.node.close_tunnel(
+                    tunnel.tunnel_id,
+                    reason="fixed_route_e2e_failed",
+                )
+
+            except Exception:
+
+                logger.warning(
+                    "event=fixed_route_cleanup_failed "
+                    "tunnel_id=%s",
+                    tunnel.tunnel_id.hex(),
+                )
+
+            raise
+
+        e2e_duration_ms = (
+            time.monotonic() - e2e_started
+        ) * 1000
+
+        print()
+        print("Fixed secure tunnel established")
+        print("-" * 60)
+
+        print(
+            f"TunnelID: {tunnel.tunnel_id.hex()}"
+        )
+
+        print(
+            f"Destination: "
+            f"{selected.destination.node_id.hex()}"
+        )
+
+        print(
+            f"Relays: {tunnel.route.relay_count}"
+        )
+
+        print(
+            f"Hops: {tunnel.route.hop_count}"
+        )
+
+        print("State:", tunnel.state.value)
+
+        print("E2E: established")
+
+        print(
+            f"Build duration: "
+            f"{build_duration_ms:.3f} ms"
+        )
+
+        print(
+            f"E2E duration: "
+            f"{e2e_duration_ms:.3f} ms"
+        )
+
+        print()
+        print("Route:")
+
+        for index, contact in enumerate(contacts):
+
+            if index == 0:
+                role = "SOURCE"
+
+            elif index == len(contacts) - 1:
+                role = "DESTINATION"
+
+            else:
+                role = f"RELAY {index}"
+
+            print(
+                f"  {role}: "
+                f"{contact.host}:{contact.port}"
             )
 
         print("-" * 60)
@@ -1097,6 +1397,111 @@ class NodeConsole:
             destination,
             content,
         )
+
+    def _require_file_service(self) -> None:
+        self._require_ake()
+        if self.node.file_manager is None or self.node.file_storage is None:
+            raise ValueError("File transfer service is disabled")
+
+    @staticmethod
+    def _print_file_result(result) -> None:
+        print(json.dumps(result.to_dict(), ensure_ascii=True, indent=2))
+
+    async def _sendfile(self, args: list[str]) -> None:
+        self._require_file_service()
+        if len(args) != 2:
+            raise ValueError('Usage: sendfile <TunnelID> "path"')
+        tunnel_id = self._parse_tunnel_id(args[0])
+        result = await self.node.send_file(tunnel_id, Path(args[1]))
+        self._print_file_result(result)
+
+    async def _sendfileto(self, args: list[str]) -> None:
+        self._require_file_service()
+        if len(args) != 2:
+            raise ValueError('Usage: sendfileto <NodeID> "path"')
+        peer = self._parse_node_id(args[0])
+        result = await self.node.send_file_to(peer, Path(args[1]))
+        self._print_file_result(result)
+
+    async def _sendfilealias(self, args: list[str]) -> None:
+        self._require_file_service()
+        if len(args) != 2:
+            raise ValueError('Usage: sendfilealias <name> "path"')
+        peer = await self._resolve_alias(args[0])
+        if peer == self.node.identity.node_id:
+            raise ValueError("Cannot send a file to local node")
+        result = await self.node.send_file_to(peer, Path(args[1]))
+        self._print_file_result(result)
+
+    async def _files(self, args: list[str]) -> None:
+        self._require_no_args(args)
+        self._require_file_service()
+        files = await asyncio.to_thread(self.node.get_received_files)
+        print(json.dumps(files, ensure_ascii=True, indent=2))
+
+    async def _transfers(self, args: list[str]) -> None:
+        self._require_no_args(args)
+        self._require_file_service()
+        transfers = await asyncio.to_thread(self.node.get_file_transfers)
+        print(json.dumps(transfers, ensure_ascii=True, indent=2))
+
+    async def _filequota(self, args: list[str]) -> None:
+        self._require_no_args(args)
+        self._require_file_service()
+        usage = await asyncio.to_thread(self.node.file_storage.storage_usage)
+        print(json.dumps(usage, ensure_ascii=True, indent=2))
+
+    async def _filetest(self, args: list[str]) -> None:
+        if len(args) not in (2, 3):
+            raise ValueError('Usage: filetest <TunnelID> "path" [RequestID]')
+        request_id = self._diagnostic_request_id(args[2:])
+        started = time.perf_counter()
+        try:
+            self._require_file_service()
+            tunnel_id = self._parse_tunnel_id(args[0])
+            result = await self.node.send_file(tunnel_id, Path(args[1]))
+            data = result.to_dict()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            data = {
+                "successful": False,
+                "error_type": type(exc).__name__,
+                "duration_ms": (time.perf_counter() - started) * 1000,
+            }
+        self._print_diagnostic("filetest", request_id, data)
+
+    @staticmethod
+    def _hash_received_file(path: Path) -> str:
+        digest = hashlib.sha256()
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(block)
+        return digest.hexdigest()
+
+    async def _filecheck(self, args: list[str]) -> None:
+        if len(args) not in (2, 3):
+            raise ValueError("Usage: filecheck <SenderID> <TransferID> [RequestID]")
+        request_id = self._diagnostic_request_id(args[2:])
+        data = {"successful": False, "found": False}
+        try:
+            self._require_file_service()
+            sender = self._parse_node_id(args[0]).hex()
+            transfer_id = self._parse_hex_id(args[1], 16, "TransferID").hex()
+            data.update(sender_node_id=sender, transfer_id=transfer_id)
+            files = await asyncio.to_thread(self.node.get_received_files)
+            matches = [item for item in files if item["sender_node_id"] == sender
+                       and item["transfer_id"] == transfer_id]
+            if len(matches) == 1:
+                item = matches[0]
+                digest = await asyncio.to_thread(self._hash_received_file, Path(item["path"]))
+                data.update(found=True, successful=True, sha256=digest,
+                            file_size=item["file_size"], filename=item["filename"])
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            data["error_type"] = type(exc).__name__
+        self._print_diagnostic("filecheck", request_id, data)
 
     async def _publish_alias(
             self,
@@ -3377,6 +3782,60 @@ class NodeConsole:
         await self._find_value(
             args,
             cache_result=False,
+        )
+
+    async def _profiles(
+        self,
+        args: list[str],
+    ) -> None:
+        """Export local relay performance profiles."""
+
+        self._require_ake()
+
+        request_id = self._diagnostic_request_id(
+            args
+        )
+
+        profiles = self.node.get_relay_profiles()
+
+        config = self.node.config
+
+        self._print_diagnostic(
+            command="profiles",
+
+            request_id=request_id,
+
+            data={
+                "ok": True,
+
+                "node_id": (
+                    self.node.identity.node_id.hex()
+                ),
+
+                "strategy": (
+                    self.node.route_selector.strategy
+                ),
+
+                "ema_alpha": (
+                    config.relay_profile_ema_alpha
+                ),
+
+                "max_profiles": (
+                    config.relay_profile_max_entries
+                ),
+
+                "ttl_seconds": (
+                    config.relay_profile_ttl_seconds
+                ),
+
+                "timestamp_ns": time.time_ns(),
+
+                "monotonic_ns": time.monotonic_ns(),
+
+                "profile_count": len(profiles),
+
+                "profiles": profiles,
+            },
         )
 
 

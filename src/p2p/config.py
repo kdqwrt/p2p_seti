@@ -7,6 +7,18 @@ from p2p.tunnel.models import (
     DEFAULT_TUNNEL_TTL,
     MIN_RELAY_COUNT,
 )
+from p2p.file_transfer.constants import (
+    MIN_FILE_CHUNK_SIZE,
+    MAX_FILE_CHUNK_SIZE,
+    DEFAULT_FILE_CHUNK_SIZE,
+    DEFAULT_MAX_FILE_SIZE,
+    DEFAULT_FILE_TIMEOUT_SECONDS,
+    DEFAULT_FILE_ACK_TIMEOUT_MS,
+    DEFAULT_FILE_MAX_RETRIES,
+    DEFAULT_MAX_ACTIVE_TRANSFERS,
+)
+import math
+
 
 class ConfigError(Exception):
     """Ошибка конфигурации узла."""
@@ -57,6 +69,35 @@ class NodeConfig:
     tunnel_health_check_interval_ms: int = 5000
     tunnel_failure_threshold: int = 2
     tunnel_rebuild_attempts: int = 3
+
+    file_transfer_enabled: bool = False
+
+    file_chunk_size: int = DEFAULT_FILE_CHUNK_SIZE
+
+    file_max_size: int = DEFAULT_MAX_FILE_SIZE
+
+    file_timeout_seconds: int = (
+        DEFAULT_FILE_TIMEOUT_SECONDS
+    )
+
+    file_ack_timeout_ms: int = (
+        DEFAULT_FILE_ACK_TIMEOUT_MS
+    )
+
+    file_max_retries: int = (
+        DEFAULT_FILE_MAX_RETRIES
+    )
+
+    file_max_active_transfers: int = (
+        DEFAULT_MAX_ACTIVE_TRANSFERS
+    )
+
+
+    relay_selection_strategy: str = "random"
+    relay_profile_ema_alpha: float = 0.2
+    relay_profile_max_entries: int = 4096
+    relay_profile_ttl_seconds: int = 3600
+    relay_diversity_mode: str = "off"
 
 
 
@@ -144,6 +185,55 @@ class NodeConfig:
 
                 tunnel_rebuild_attempts=data.get(
                     "tunnel_rebuild_attempts", 3
+                ),
+                file_transfer_enabled=data.get(
+                    "file_transfer_enabled",
+                    False,
+                ),
+
+                file_chunk_size=data.get(
+                    "file_chunk_size",
+                    DEFAULT_FILE_CHUNK_SIZE,
+                ),
+
+                file_max_size=data.get(
+                    "file_max_size",
+                    DEFAULT_MAX_FILE_SIZE,
+                ),
+
+                file_timeout_seconds=data.get(
+                    "file_timeout_seconds",
+                    DEFAULT_FILE_TIMEOUT_SECONDS,
+                ),
+
+                file_ack_timeout_ms=data.get(
+                    "file_ack_timeout_ms",
+                    DEFAULT_FILE_ACK_TIMEOUT_MS,
+                ),
+
+                file_max_retries=data.get(
+                    "file_max_retries",
+                    DEFAULT_FILE_MAX_RETRIES,
+                ),
+
+                file_max_active_transfers=data.get(
+                    "file_max_active_transfers",
+                    DEFAULT_MAX_ACTIVE_TRANSFERS,
+                ),
+                relay_selection_strategy=data.get(
+                    "relay_selection_strategy", "random"
+                ),
+                relay_profile_ema_alpha=data.get(
+                    "relay_profile_ema_alpha", 0.2
+                ),
+                relay_profile_max_entries=data.get(
+                    "relay_profile_max_entries", 4096
+                ),
+                relay_profile_ttl_seconds=data.get(
+                    "relay_profile_ttl_seconds", 3600
+                ),
+                relay_diversity_mode=data.get(
+                    "relay_diversity_mode", "off"
                 ),
             )
 
@@ -302,6 +392,8 @@ class NodeConfig:
 
         # Проверка конфигурации туннелей.
         self.validate_tunnel_settings()
+        self.validate_file_settings()
+        self.validate_relay_settings()
 
 
         # Проверка конфигурации AKE.
@@ -447,6 +539,157 @@ class NodeConfig:
                 "must be less than tunnel TTL"
             )
 
+    def validate_file_settings(self) -> None:
+        """Validate Sprint 7 file transfer settings."""
+
+        if type(self.file_transfer_enabled) is not bool:
+            raise ConfigError(
+                "file_transfer_enabled must be a boolean"
+            )
+
+        settings = {
+            "file_chunk_size": self.file_chunk_size,
+            "file_max_size": self.file_max_size,
+            "file_timeout_seconds":
+                self.file_timeout_seconds,
+            "file_ack_timeout_ms":
+                self.file_ack_timeout_ms,
+            "file_max_retries":
+                self.file_max_retries,
+            "file_max_active_transfers":
+                self.file_max_active_transfers,
+        }
+
+        for name, value in settings.items():
+
+            if type(value) is not int:
+                raise ConfigError(
+                    f"{name} must be an integer"
+                )
+
+            if value <= 0:
+                raise ConfigError(
+                    f"{name} must be greater than 0"
+                )
+
+        if not (
+            MIN_FILE_CHUNK_SIZE
+            <= self.file_chunk_size
+            <= MAX_FILE_CHUNK_SIZE
+        ):
+            raise ConfigError(
+                "file_chunk_size must be between "
+                f"{MIN_FILE_CHUNK_SIZE} and "
+                f"{MAX_FILE_CHUNK_SIZE} bytes"
+            )
+
+        if self.file_max_size > 0x7FFFFFFFFFFFFFFF:
+            raise ConfigError(
+                "file_max_size exceeds protocol limit"
+            )
+
+        if self.file_max_retries > 100:
+            raise ConfigError(
+                "file_max_retries must not exceed 100"
+            )
+
+        if self.file_max_active_transfers > 1024:
+            raise ConfigError(
+                "file_max_active_transfers "
+                "must not exceed 1024"
+            )
+
+        if (
+            self.file_ack_timeout_ms
+            >= self.file_timeout_seconds * 1000
+        ):
+            raise ConfigError(
+                "file_ack_timeout_ms must be less "
+                "than the file transfer timeout"
+            )
+
+        if self.file_transfer_enabled:
+
+            if self.transport_mode != "ake":
+                raise ConfigError(
+                    "File transfer requires AKE transport"
+                )
+
+            from p2p.tunnel.e2e import (
+                MAX_E2E_PLAINTEXT,
+            )
+
+            # Reserve space for protocol metadata.
+            required_plaintext_size = (
+                self.file_chunk_size + 512
+            )
+
+            if (
+                required_plaintext_size
+                > MAX_E2E_PLAINTEXT
+            ):
+                raise ConfigError(
+                    "File chunk exceeds E2E limit"
+                )
+
+            # Conservative allowance for nested frames.
+            required_frame_payload = (
+                self.file_chunk_size + 768
+            )
+
+            if (
+                required_frame_payload
+                > self.max_frame_payload
+            ):
+                raise ConfigError(
+                    "File chunk exceeds frame limit"
+                )
+
+    def validate_relay_settings(self) -> None:
+
+        if (
+            type(self.relay_selection_strategy) is not str
+            or self.relay_selection_strategy
+            not in ("random", "rated")
+        ):
+            raise ValueError(
+                "Invalid relay selection strategy"
+            )
+
+        alpha = self.relay_profile_ema_alpha
+
+        if (
+            type(alpha) not in (int, float)
+            or not math.isfinite(alpha)
+            or not 0 < alpha <= 1
+        ):
+            raise ValueError(
+                "Invalid relay profile EMA alpha"
+            )
+
+        if (
+            type(self.relay_profile_max_entries) is not int
+            or not 1 <= self.relay_profile_max_entries <= 65536
+        ):
+            raise ValueError(
+                "Invalid relay profile capacity"
+            )
+
+        if (
+            type(self.relay_profile_ttl_seconds) is not int
+            or self.relay_profile_ttl_seconds <= 0
+        ):
+            raise ValueError(
+                "Invalid relay profile TTL"
+            )
+        if (
+            type(self.relay_diversity_mode) is not str
+            or self.relay_diversity_mode
+            not in ("off", "prefer", "strict")
+        ):
+            raise ValueError(
+                "Invalid relay diversity mode"
+            )
 
 
     def get_ake_options(self):

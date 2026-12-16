@@ -1,0 +1,208 @@
+{
+  "schema_version": 1,
+  "project": "p2p-sprint7",
+  "image": "p2p-seti:sprint7",
+  "image_id": "sha256:dccb5a9184c0dff9238e19f9b48abd88f01c3d09cc601ebafbae400c6966d3da",
+  "node_count": 21,
+  "unique_node_ids": 21,
+  "port": 9100,
+  "network": "p2p-sprint7-net",
+  "subnet": "10.77.0.0/16",
+  "gateway": "10.77.0.1",
+  "bootstrap_topology": "chain",
+  "relay_selection_strategy": "random",
+  "relay_diversity_mode": "off",
+  "config_sha256": {
+    "node01": "96f3c5966c5d589e0544bf0462199d1c64fda86fe4cec4f42fe8acedb3002581",
+    "node02": "fb4aafde15bdac15831312ab143ab55c22c948cc578c924f53a12470a61a94d0",
+    "node03": "00e2e31a1049ce7e581e30493e78d5b11599271b0a8a2a6c4335f141292c7035",
+    "node04": "f4fba01c9c075dffe4a85ceee4577645364de85f324f5e11e95bf275ee968b29",
+    "node05": "0637d7d801c05777e3d3a2d6570ce1c9058652619f02faeb8bce2d370a6e02bd",
+    "node06": "d3e1b41c57a56a6d63d65f08538610885973f0a31370971958b0795058af4a31",
+    "node07": "b2345b020486a595909d0126b617c707e6e1a146a355b08ae85b1a7d1020978e",
+    "node08": "91b68d15f700388367e4d870f8807fba79caf1c7499b26ff8e901cab56e48bd3",
+    "node09": "56671d7bd29220b26a0a356a65f61ed00c91b38f8875fe52a6ef239a77664a90",
+    "node10": "1c1d83734f66e513de7020a50b502fab2775dd37a63d1c30b2b0036aeb1b5566",
+    "node11": "6bec2617572aaa9b258a444cf3baf6fe608ea334901b8b957ecb0de0195028c2",
+    "node12": "aea242eff74ae0b765f14f8b3daffa0e83854f9bbfbcd2a0afd900039c6d920e",
+    "node13": "12b22eca59c5bce7520acacb701d785eb4b50f54d3ebe92667adf0dd0352a927",
+    "node14": "590fa9b80df7ebbc45f16bc5e89e117a3f64240ee532673a7d27c9e75adfe750",
+    "node15": "4c341e3abdd5c11074d3a08c7489d832d9096ea94a6bf9f712240fc9ce8dac09",
+    "node16": "2ed2ea837cb73ed13be879af4a66cc9c7d7bde7e7c3656377fd38dfc9b50a746",
+    "node17": "7086b217216cc8e225494b92c2304bace7cffab45d109d6b9218d448a2678ed7",
+    "node18": "0612b1c9fc0d7caae511a7e4c2d21a0c4335d4c4a773d5694e650c7021c036a6",
+    "node19": "3e1b30edbf4cbfb47d05b34924dab3e4a22ae9c5b2039b5e1fe5f8561809f6f9",
+    "node20": "2a888a21193cddb05027c3636e1a6e07b0c54ff5647754403b85914d3943688f",
+    "node21": "acb0ae72062a4095e20d31f91002584364558c99f705bbd2c51c9eafd0b6dc08"
+  },
+  "nodes": [
+    {
+      "index": 1,
+      "name": "node01",
+      "ip": "10.77.1.11",
+      "port": 9100,
+      "node_id": "e42288488913556f97eab88af1fd6c67aed01427b4a9f399d961cd5f2faf5129",
+      "volume": "p2p-sprint7-node01-runtime"
+    },
+    {
+      "index": 2,
+      "name": "node02",
+      "ip": "10.77.1.12",
+      "port": 9100,
+      "node_id": "7c2ff374c23063d6f320d2b553d5298c7ae2feb5775105ad7d7772da095268ce",
+      "volume": "p2p-sprint7-node02-runtime"
+    },
+    {
+      "index": 3,
+      "name": "node03",
+      "ip": "10.77.1.13",
+      "port": 9100,
+      "node_id": "187ee1224a0b284d26ab08573b98270f35509a288dd17dc681a57089b13bc43b",
+      "volume": "p2p-sprint7-node03-runtime"
+    },
+    {
+      "index": 4,
+      "name": "node04",
+      "ip": "10.77.1.14",
+      "port": 9100,
+      "node_id": "c60df937eadb74309ff81e1b70deb102142ab01d8aefbd39897c1a529b518d58",
+      "volume": "p2p-sprint7-node04-runtime"
+    },
+    {
+      "index": 5,
+      "name": "node05",
+      "ip": "10.77.1.15",
+      "port": 9100,
+      "node_id": "5389d414cdfd2cf129a36a5651a38edb07a0aa074a0cd3a6fbf870aa52a828f1",
+      "volume": "p2p-sprint7-node05-runtime"
+    },
+    {
+      "index": 6,
+      "name": "node06",
+      "ip": "10.77.1.16",
+      "port": 9100,
+      "node_id": "a7a133a56a97eea5e0759abd57e801c58ee27778098dbc4d4f9c0096f39185a1",
+      "volume": "p2p-sprint7-node06-runtime"
+    },
+    {
+      "index": 7,
+      "name": "node07",
+      "ip": "10.77.1.17",
+      "port": 9100,
+      "node_id": "422e9ba79a11f348c412959fb7dd47fa488c996bf7be1723149771915739f298",
+      "volume": "p2p-sprint7-node07-runtime"
+    },
+    {
+      "index": 8,
+      "name": "node08",
+      "ip": "10.77.2.11",
+      "port": 9100,
+      "node_id": "af563b9b3bed32bc7b1542ea46f5ef30b5018dd8b321513fe0f5e55db3e9c5a2",
+      "volume": "p2p-sprint7-node08-runtime"
+    },
+    {
+      "index": 9,
+      "name": "node09",
+      "ip": "10.77.2.12",
+      "port": 9100,
+      "node_id": "d1e6d30ffda171c118fb731a5178f751fe331bc9bb9e09693b6fd6d10b3db4e7",
+      "volume": "p2p-sprint7-node09-runtime"
+    },
+    {
+      "index": 10,
+      "name": "node10",
+      "ip": "10.77.2.13",
+      "port": 9100,
+      "node_id": "e38fa367976c36a2d2a12cbf8fe5bf828bf2fa1e655527bdd5d4e5161ada25d7",
+      "volume": "p2p-sprint7-node10-runtime"
+    },
+    {
+      "index": 11,
+      "name": "node11",
+      "ip": "10.77.2.14",
+      "port": 9100,
+      "node_id": "9a2b98d859b4a9c95b3cf8b4b9e6eb4e78e6bd27f787548204a59594084add3e",
+      "volume": "p2p-sprint7-node11-runtime"
+    },
+    {
+      "index": 12,
+      "name": "node12",
+      "ip": "10.77.2.15",
+      "port": 9100,
+      "node_id": "dca73f90b8dfae129c0e0ff4a34be82088d7a9c2ec7807dabd653361a36d4733",
+      "volume": "p2p-sprint7-node12-runtime"
+    },
+    {
+      "index": 13,
+      "name": "node13",
+      "ip": "10.77.2.16",
+      "port": 9100,
+      "node_id": "fedf8dccad22479ccab181353d6c15aa7770f3f0ca2b1e0d8feb00a1966252e6",
+      "volume": "p2p-sprint7-node13-runtime"
+    },
+    {
+      "index": 14,
+      "name": "node14",
+      "ip": "10.77.2.17",
+      "port": 9100,
+      "node_id": "512d984e2f289609eb017c609643860949e983747e1ff34cb0b38734d9b09551",
+      "volume": "p2p-sprint7-node14-runtime"
+    },
+    {
+      "index": 15,
+      "name": "node15",
+      "ip": "10.77.3.11",
+      "port": 9100,
+      "node_id": "b4bbe5c56156e2b765a6337ef5a84a144f0b77ba79584c6469bf8c62148b1894",
+      "volume": "p2p-sprint7-node15-runtime"
+    },
+    {
+      "index": 16,
+      "name": "node16",
+      "ip": "10.77.3.12",
+      "port": 9100,
+      "node_id": "4d91e63911ad5e64389b3021465b1e5344c3a225a4a05caf2773716e117dc062",
+      "volume": "p2p-sprint7-node16-runtime"
+    },
+    {
+      "index": 17,
+      "name": "node17",
+      "ip": "10.77.3.13",
+      "port": 9100,
+      "node_id": "87f25f10642ca4be9e89faa185ffd827121de81d912af7d865c391eb8f171970",
+      "volume": "p2p-sprint7-node17-runtime"
+    },
+    {
+      "index": 18,
+      "name": "node18",
+      "ip": "10.77.3.14",
+      "port": 9100,
+      "node_id": "f966f060bf88385fcfb34a3c0c52ab9b9e833d8f641a3ab0cf00a55903fc785a",
+      "volume": "p2p-sprint7-node18-runtime"
+    },
+    {
+      "index": 19,
+      "name": "node19",
+      "ip": "10.77.3.15",
+      "port": 9100,
+      "node_id": "88bbd188d3371c04ef5c38fa02206d504ed8641fad1e81792d4c8f3ecb3e38c4",
+      "volume": "p2p-sprint7-node19-runtime"
+    },
+    {
+      "index": 20,
+      "name": "node20",
+      "ip": "10.77.3.16",
+      "port": 9100,
+      "node_id": "359060e5492712f1f7f3163e627614ba3d43ea159060d2adc5b33d611f02b098",
+      "volume": "p2p-sprint7-node20-runtime"
+    },
+    {
+      "index": 21,
+      "name": "node21",
+      "ip": "10.77.3.17",
+      "port": 9100,
+      "node_id": "fa7990d1eeebc82ba293d3124404a8706d12ee28cf7e529c95d2bb3232bd7963",
+      "volume": "p2p-sprint7-node21-runtime"
+    }
+  ]
+}

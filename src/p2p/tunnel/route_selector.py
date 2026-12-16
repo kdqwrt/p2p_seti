@@ -10,11 +10,19 @@ from p2p.protocol.contact import Contact, validate_contact
 from p2p.protocol.payload_codec import PayloadError
 from p2p.routing.lookup import LookupResult
 from p2p.transport.connection import RpcError
+from p2p.tunnel.relay_profiles import RelayProfileStore
+from p2p.tunnel.relay_rating import calculate_relay_rating
 from p2p.tunnel.models import (
     DEFAULT_MAX_HOPS,
     MIN_RELAY_COUNT,
     TunnelRoute,
     validate_node_id,
+)
+
+from p2p.tunnel.relay_diversity import (
+    validate_diversity_mode,
+    order_diverse_candidates,
+    describe_route_diversity,
 )
 
 logger = logging.getLogger(__name__)
@@ -102,6 +110,9 @@ class RouteSelector:
         alpha: int = 3,
         discovery_attempts: int = 4,
         selection_timeout: float = 15.0,
+        strategy: str = "random",
+        relay_profiles: RelayProfileStore | None = None,
+        diversity_mode: str = "off",
     ) -> None:
         validate_contact(local_contact)
         validate_node_id(local_contact.node_id)
@@ -135,6 +146,18 @@ class RouteSelector:
             raise ValueError(
                 "Invalid selection_timeout"
             )
+
+        if type(strategy) is not str or strategy not in ("random", "rated"):
+            raise ValueError("Invalid relay selection strategy")
+
+        if strategy == "rated" and not isinstance(relay_profiles, RelayProfileStore):
+            raise ValueError("Rated selection requires relay profiles")
+
+        self.strategy = strategy
+        self.relay_profiles = relay_profiles
+        validate_diversity_mode(diversity_mode)
+
+        self.diversity_mode = diversity_mode
 
         self.local_contact = local_contact
         self.lookup = lookup
@@ -320,7 +343,31 @@ class RouteSelector:
             ),
         }
 
+        # Shuffle first so ties retain a random order.
         self._random.shuffle(available)
+
+        if self.strategy == "rated":
+            assert self.relay_profiles is not None
+            available.sort(
+                key=lambda contact: calculate_relay_rating(
+                    self.relay_profiles.get(contact.node_id)
+                ),
+                reverse=True,
+            )
+
+
+        available = [
+            contact
+            for contact in available
+            if (contact.host, contact.port)
+            not in used_endpoints
+        ]
+
+
+        available = order_diverse_candidates(
+            available,
+            mode=self.diversity_mode,
+        )
 
         relays: list[Contact] = []
 
@@ -374,9 +421,10 @@ class RouteSelector:
 
         logger.info(
             "event=tunnel_route_selected "
-            "strategy=random_verified "
+            "strategy=%s_verified "
             "candidates=%d available=%d "
             "relays=%d hops=%d route=%s",
+            self.strategy,
             len(candidates),
             len(available),
             route.relay_count,
@@ -385,6 +433,26 @@ class RouteSelector:
                 node_id.hex()
                 for node_id in route.nodes
             ),
+        )
+        diversity = describe_route_diversity(
+            selected.relays
+        )
+
+        logger.info(
+            "event=tunnel_route_diversity "
+            "mode=%s strategy=%s "
+            "distinct_subnets=%d "
+            "unknown_subnets=%d "
+            "max_relays_per_subnet=%d "
+            "max_subnet_share=%.6f "
+            "diversity_ratio=%.6f",
+            self.diversity_mode,
+            self.strategy,
+            diversity["distinct_subnets"],
+            diversity["unknown_subnet_count"],
+            diversity["max_relays_per_subnet"],
+            diversity["max_subnet_share"],
+            diversity["diversity_ratio"],
         )
 
         return selected

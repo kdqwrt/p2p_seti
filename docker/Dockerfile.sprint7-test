@@ -1,0 +1,3 @@
+FROM p2p-seti:sprint7
+
+RUN python -m pip install pytest==9.1.1 pytest-asyncio==1.4.0

@@ -1,0 +1,52 @@
+# Deny everything by default.
+**
+
+# Application entry point and package metadata.
+!main.py
+!pyproject.toml
+!requirements.txt
+
+# Application source.
+!src/
+!src/p2p/
+!src/p2p/**
+
+# Exclude caches and generated artifacts.
+**/__pycache__/
+**/.pytest_cache/
+**/*.pyc
+**/*.pyo
+**/*.bak
+
+# Exclude state and sensitive directories.
+**/state/
+**/states/
+**/keys/
+**/certs/
+**/secrets/
+**/logs/
+**/received_files/
+**/.partial/
+**/.git/
+**/.venv/
+**/venv/
+
+# Exclude sensitive file formats.
+**/*.pem
+**/*.key
+**/*.crt
+**/*.cer
+**/*.der
+**/*.p12
+**/*.pfx
+**/*.env
+**/.env*
+**/*.json
+**/*.bin
+**/*.db
+**/*.sqlite
+**/*.sqlite3
+**/*.pcap
+**/*.pcapng
+**/*.log
+**/*.zip

@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "route_indexes": [
+    1,
+    6,
+    11,
+    16,
+    21
+  ],
+  "relay_count": 3,
+  "hop_count": 4,
+  "contacts": [
+    {
+      "node_id": "e42288488913556f97eab88af1fd6c67aed01427b4a9f399d961cd5f2faf5129",
+      "identity_algorithm": "ed25519",
+      "identity_public_key": "4e761257302786c0cf887d0a4c50443e354f65b6c63f799b94a766eca30dbf2b",
+      "host": "10.77.1.11",
+      "port": 9100
+    },
+    {
+      "node_id": "a7a133a56a97eea5e0759abd57e801c58ee27778098dbc4d4f9c0096f39185a1",
+      "identity_algorithm": "ed25519",
+      "identity_public_key": "b51ea7e4aa5057c2c96eabcc0a125a69f44f04e395b561b21c2b896d7ca82108",
+      "host": "10.77.1.16",
+      "port": 9100
+    },
+    {
+      "node_id": "9a2b98d859b4a9c95b3cf8b4b9e6eb4e78e6bd27f787548204a59594084add3e",
+      "identity_algorithm": "ed25519",
+      "identity_public_key": "12d89f59982135fb7f8d9fb3feb4562c20a670be271a83d2f2c48901f403d77c",
+      "host": "10.77.2.14",
+      "port": 9100
+    },
+    {
+      "node_id": "4d91e63911ad5e64389b3021465b1e5344c3a225a4a05caf2773716e117dc062",
+      "identity_algorithm": "ed25519",
+      "identity_public_key": "c9a640e9fe6954a5471b3d528ced75f0fe7cd3665dae0e236ee91fad013c9b74",
+      "host": "10.77.3.12",
+      "port": 9100
+    },
+    {
+      "node_id": "fa7990d1eeebc82ba293d3124404a8706d12ee28cf7e529c95d2bb3232bd7963",
+      "identity_algorithm": "ed25519",
+      "identity_public_key": "04423e6499db006ccf6f21941426ff4671e6548d4122bcc9cfcf6f079102d518",
+      "host": "10.77.3.17",
+      "port": 9100
+    }
+  ]
+}

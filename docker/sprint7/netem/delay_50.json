@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "name": "delay_50",
+  "node_indexes": [
+    1
+  ],
+  "delay_ms": 50,
+  "loss_percent": 0,
+  "seed": 42,
+  "queue_limit": 1000
+}

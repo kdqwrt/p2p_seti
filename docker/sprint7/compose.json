@@ -1,0 +1,737 @@
+{
+  "name": "p2p-sprint7",
+  "services": {
+    "node01": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node01",
+      "hostname": "node01",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node01:/runtime",
+        "./configs/node01.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.1.11"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node02": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node02",
+      "hostname": "node02",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node02:/runtime",
+        "./configs/node02.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.1.12"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node03": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node03",
+      "hostname": "node03",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node03:/runtime",
+        "./configs/node03.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.1.13"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node04": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node04",
+      "hostname": "node04",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node04:/runtime",
+        "./configs/node04.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.1.14"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node05": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node05",
+      "hostname": "node05",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node05:/runtime",
+        "./configs/node05.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.1.15"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node06": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node06",
+      "hostname": "node06",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node06:/runtime",
+        "./configs/node06.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.1.16"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node07": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node07",
+      "hostname": "node07",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node07:/runtime",
+        "./configs/node07.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.1.17"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node08": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node08",
+      "hostname": "node08",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node08:/runtime",
+        "./configs/node08.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.2.11"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node09": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node09",
+      "hostname": "node09",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node09:/runtime",
+        "./configs/node09.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.2.12"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node10": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node10",
+      "hostname": "node10",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node10:/runtime",
+        "./configs/node10.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.2.13"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node11": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node11",
+      "hostname": "node11",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node11:/runtime",
+        "./configs/node11.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.2.14"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node12": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node12",
+      "hostname": "node12",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node12:/runtime",
+        "./configs/node12.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.2.15"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node13": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node13",
+      "hostname": "node13",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node13:/runtime",
+        "./configs/node13.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.2.16"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node14": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node14",
+      "hostname": "node14",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node14:/runtime",
+        "./configs/node14.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.2.17"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node15": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node15",
+      "hostname": "node15",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node15:/runtime",
+        "./configs/node15.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.3.11"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node16": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node16",
+      "hostname": "node16",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node16:/runtime",
+        "./configs/node16.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.3.12"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node17": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node17",
+      "hostname": "node17",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node17:/runtime",
+        "./configs/node17.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.3.13"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node18": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node18",
+      "hostname": "node18",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node18:/runtime",
+        "./configs/node18.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.3.14"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node19": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node19",
+      "hostname": "node19",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node19:/runtime",
+        "./configs/node19.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.3.15"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node20": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node20",
+      "hostname": "node20",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node20:/runtime",
+        "./configs/node20.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.3.16"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    },
+    "node21": {
+      "image": "p2p-seti:sprint7",
+      "container_name": "p2p-sprint7-node21",
+      "hostname": "node21",
+      "init": true,
+      "stdin_open": true,
+      "tty": true,
+      "command": [
+        "--config",
+        "/runtime/config/node.json",
+        "--interactive"
+      ],
+      "cap_add": [
+        "NET_ADMIN"
+      ],
+      "security_opt": [
+        "no-new-privileges:true"
+      ],
+      "volumes": [
+        "node21:/runtime",
+        "./configs/node21.json:/runtime/config/node.json:ro"
+      ],
+      "networks": {
+        "underlay": {
+          "ipv4_address": "10.77.3.17"
+        }
+      },
+      "restart": "no",
+      "stop_grace_period": "30s"
+    }
+  },
+  "networks": {
+    "underlay": {
+      "name": "p2p-sprint7-net",
+      "driver": "bridge",
+      "internal": true,
+      "enable_ipv6": false,
+      "ipam": {
+        "config": [
+          {
+            "subnet": "10.77.0.0/16",
+            "gateway": "10.77.0.1"
+          }
+        ]
+      }
+    }
+  },
+  "volumes": {
+    "node01": {
+      "external": true,
+      "name": "p2p-sprint7-node01-runtime"
+    },
+    "node02": {
+      "external": true,
+      "name": "p2p-sprint7-node02-runtime"
+    },
+    "node03": {
+      "external": true,
+      "name": "p2p-sprint7-node03-runtime"
+    },
+    "node04": {
+      "external": true,
+      "name": "p2p-sprint7-node04-runtime"
+    },
+    "node05": {
+      "external": true,
+      "name": "p2p-sprint7-node05-runtime"
+    },
+    "node06": {
+      "external": true,
+      "name": "p2p-sprint7-node06-runtime"
+    },
+    "node07": {
+      "external": true,
+      "name": "p2p-sprint7-node07-runtime"
+    },
+    "node08": {
+      "external": true,
+      "name": "p2p-sprint7-node08-runtime"
+    },
+    "node09": {
+      "external": true,
+      "name": "p2p-sprint7-node09-runtime"
+    },
+    "node10": {
+      "external": true,
+      "name": "p2p-sprint7-node10-runtime"
+    },
+    "node11": {
+      "external": true,
+      "name": "p2p-sprint7-node11-runtime"
+    },
+    "node12": {
+      "external": true,
+      "name": "p2p-sprint7-node12-runtime"
+    },
+    "node13": {
+      "external": true,
+      "name": "p2p-sprint7-node13-runtime"
+    },
+    "node14": {
+      "external": true,
+      "name": "p2p-sprint7-node14-runtime"
+    },
+    "node15": {
+      "external": true,
+      "name": "p2p-sprint7-node15-runtime"
+    },
+    "node16": {
+      "external": true,
+      "name": "p2p-sprint7-node16-runtime"
+    },
+    "node17": {
+      "external": true,
+      "name": "p2p-sprint7-node17-runtime"
+    },
+    "node18": {
+      "external": true,
+      "name": "p2p-sprint7-node18-runtime"
+    },
+    "node19": {
+      "external": true,
+      "name": "p2p-sprint7-node19-runtime"
+    },
+    "node20": {
+      "external": true,
+      "name": "p2p-sprint7-node20-runtime"
+    },
+    "node21": {
+      "external": true,
+      "name": "p2p-sprint7-node21-runtime"
+    }
+  }
+}
